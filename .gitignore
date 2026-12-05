@@ -1,0 +1,10 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Build-Ergebnisse (später: fertige Apps)
+build/
+dist/
+*.spec
