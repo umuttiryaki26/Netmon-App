@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import logging.handlers
 import shutil
+import signal
 import sys
 from pathlib import Path
 
@@ -19,7 +20,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from . import kern as nm
 
 from . import APP_NAME, APP_VERSION
-from .einstellungen import EinstellungsSpeicher, leere_konfiguration
+from .einstellungen import EinstellungsSpeicher, TelegramSpeicher, TelegramZugang, leere_konfiguration
 from .einzelinstanz import Einzelinstanz
 from .hauptfenster import Hauptfenster
 from .symbole import app_icon
@@ -35,6 +36,16 @@ class NetmonApp(QApplication):
         if ereignis.type() == QEvent.Type.Quit:
             self.beenden_angefordert.emit()
         return super().event(ereignis)
+
+
+def signale_abfangen(app: QApplication) -> None:
+    """SIGTERM (z. B. beim Abmelden oder Herunterfahren) und Strg+C im Terminal beenden
+    die App sauber – mit Stoppnachricht und Freigabe der Sperre. Python führt den
+    Handler aus, sobald wieder Python-Code läuft (spätestens mit dem Sekunden-Takt
+    des Hauptfensters)."""
+    for name in ("SIGTERM", "SIGINT"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), lambda *_: app.quit())
 
 
 def logging_einrichten(ordner: Path) -> None:
@@ -66,6 +77,17 @@ def einstellungen_laden(speicher: EinstellungsSpeicher) -> nm.Konfiguration:
         return leere_konfiguration()
 
 
+def telegram_laden(speicher: TelegramSpeicher) -> TelegramZugang:
+    try:
+        return speicher.laden()
+    except nm.KonfigFehler as fehler:
+        log.error("Telegram-Zugangsdaten nicht lesbar: %s", fehler)
+        QMessageBox.warning(None, APP_NAME,
+                            f"Die Telegram-Zugangsdaten konnten nicht gelesen werden:\n\n{fehler}\n\n"
+                            "Telegram bleibt ausgeschaltet, bis du es in den Einstellungen neu einrichtest.")
+        return TelegramZugang()
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
     minimiert = "--minimiert" in argv[1:]
@@ -95,12 +117,20 @@ def main(argv: list[str] | None = None) -> int:
     logging_einrichten(speicher.ordner)
     log.info("%s %s gestartet, Einstellungen: %s", APP_NAME, APP_VERSION, speicher.pfad)
     konfig = einstellungen_laden(speicher)
+    zugang = telegram_laden(TelegramSpeicher(speicher.ordner))
 
     if shutil.which("ping") is None:
         QMessageBox.warning(None, APP_NAME, "Das Programm „ping“ wurde nicht gefunden. Geräte, die per Ping "
                                             "geprüft werden, erscheinen deshalb als nicht erreichbar.")
 
-    fenster = Hauptfenster(speicher, konfig)
+    fenster = Hauptfenster(speicher, konfig, zugang=zugang)
+    signale_abfangen(app)
+    if fenster.autostart is not None:
+        try:
+            if fenster.autostart.auffrischen():  # App wurde verschoben oder aktualisiert
+                log.info("Autostart-Eintrag aktualisiert: %s", fenster.autostart.ort)
+        except OSError as fehler:
+            log.warning("Autostart-Eintrag konnte nicht aktualisiert werden: %s", fehler)
     app.beenden_angefordert.connect(fenster.beenden_vormerken)
     app.aboutToQuit.connect(fenster.herunterfahren)  # auch wenn das Fenster gerade versteckt ist
     instanz.aufgerufen.connect(fenster.zeigen)

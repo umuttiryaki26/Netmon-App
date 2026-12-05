@@ -145,3 +145,60 @@ def infobereich_ort() -> str:
     if sys.platform == "win32":
         return "im Infobereich der Taskleiste (ggf. hinter dem Pfeil ˄)"
     return "im Infobereich der Kontrollleiste"
+
+
+# --- Einstellungen und Telegram -------------------------------------------------
+
+def zeitspanne_text(sekunden: float) -> str:
+    """45 → '45 Sekunden', 180 → '3 Minuten', 150 → '2,5 Minuten', 5400 → '1,5 Stunden'"""
+    def zahl(wert: float) -> str:
+        return f"{wert:g}" if wert == int(wert) else f"{wert:.1f}".replace(".", ",")
+
+    if sekunden < 60:
+        wert, einzahl, mehrzahl = round(sekunden), "Sekunde", "Sekunden"
+    elif sekunden < 3600:
+        wert, einzahl, mehrzahl = round(sekunden / 60, 1), "Minute", "Minuten"
+    else:
+        wert, einzahl, mehrzahl = round(sekunden / 3600, 1), "Stunde", "Stunden"
+    return f"{zahl(wert)} {einzahl if wert == 1 else mehrzahl}"
+
+
+def alarm_hinweis(intervall: float, fehlversuche: int) -> str:
+    """Erklärt, wie schnell ein Ausfall gemeldet wird."""
+    if fehlversuche == 1:
+        return (f"Ein Ausfall wird spätestens nach etwa {zeitspanne_text(intervall)} gemeldet – "
+                "schon bei der ersten fehlgeschlagenen Prüfung.")
+    gesamt = f"Ein Ausfall wird spätestens nach etwa {zeitspanne_text(intervall * fehlversuche)} gemeldet. "
+    if fehlversuche == 2:
+        return gesamt + "Eine einzelne fehlgeschlagene Prüfung löst noch keinen Alarm aus."
+    return gesamt + (f"Kürzere Aussetzer (bis zu {fehlversuche - 1} fehlgeschlagene Prüfungen in Folge) "
+                     "lösen keinen Alarm aus.")
+
+
+def telegram_fehler_text(fehler: nm.TelegramFehler) -> str:
+    """Verständliche Erklärung eines Telegram-Fehlers (der Token ist darin nie enthalten)."""
+    text = str(fehler)
+    if fehler.http_status in (401, 404):  # 404: Token falsch aufgebaut
+        return "Telegram kennt diesen Bot-Token nicht. Prüfe, ob er vollständig kopiert wurde."
+    if fehler.http_status == 403:
+        return "Der Bot darf in diesen Chat nicht schreiben – wurde er blockiert oder aus der Gruppe entfernt?"
+    if fehler.http_status == 400 and "chat not found" in text.lower():
+        return "Chat nicht gefunden. Aus diesem Chat muss dem Bot zuerst eine Nachricht geschickt werden."
+    if fehler.http_status == 409:
+        return ("Ein anderes Programm ruft gerade Nachrichten für diesen Bot ab – läuft z. B. das "
+                "Terminal-Skript mit demselben Bot?")
+    if fehler.http_status == 429:
+        return "Zu viele Anfragen an Telegram – bitte einen Moment warten."
+    if fehler.http_status is None:
+        return f"Telegram ist nicht erreichbar ({text}). Besteht eine Internetverbindung?"
+    return f"Telegram meldet einen Fehler: {text}"
+
+
+def start_nachricht(anzahl_geraete: int) -> str:
+    if anzahl_geraete == 0:
+        return "▶️ Netmon wurde gestartet – es sind noch keine Geräte eingetragen."
+    return f"▶️ Netmon wurde gestartet und überwacht {geraete_anzahl(anzahl_geraete)}."
+
+
+STOPP_NACHRICHT = "⏹ Netmon wurde beendet – Ausfälle werden bis zum nächsten Start nicht gemeldet."
+TEST_NACHRICHT = "✅ Testnachricht von Netmon – die Verbindung zu Telegram funktioniert!"

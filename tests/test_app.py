@@ -19,12 +19,18 @@ from netmon import kern as nm  # noqa: E402
 
 try:
     from PySide6.QtCore import QCoreApplication, QSettings, Qt
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QDialog
 except ImportError:  # pragma: no cover
     QApplication = None
 
 if QApplication is not None:
-    from netmon.einstellungen import EinstellungsSpeicher, geraete_zusammenfuehren, leere_konfiguration
+    from netmon.autostart import (
+        MacAutostart, WindowsAutostart, XdgAutostart, desktop_exec, startbefehl,
+    )
+    from netmon.einstellungen import (
+        EinstellungsSpeicher, TelegramSpeicher, TelegramZugang, geraete_zusammenfuehren, leere_konfiguration,
+    )
+    from netmon.einstellungen_dialog import ChatSucheDialog, EinstellungsDialog, Oberflaeche
     from netmon.geraet_dialog import GeraetDialog, ports_auswerten
     from netmon.einzelinstanz import Einzelinstanz
     from netmon.hauptfenster import Hauptfenster
@@ -57,6 +63,39 @@ def warten_bis(bedingung, sekunden=5.0):
 
 def geraet(name, host="10.0.0.1", ports=(), ping=True):
     return nm.Geraet(name=name, host=host, ports=list(ports), ping=ping)
+
+
+TOKEN = "123456789:" + "A" * 35
+
+
+class FakeTelegramApi(nm.Telegram):
+    """Ersetzt die Bot-API in den Tests (kein Netzwerk). senden/an_alle bleiben echt."""
+
+    def __init__(self, token, chat_ids):
+        super().__init__(token, chat_ids)
+        self.anfragen = []
+        self.fehler = {}  # Methode oder (Methode, chat_id) → TelegramFehler
+        self.updates = []
+        FakeTelegramApi.letzte = self
+
+    @property
+    def gesendet(self):
+        return [(p["chat_id"], p["text"]) for m, p in self.anfragen if m == "sendMessage"]
+
+    def anfrage(self, methode, parameter=None, timeout=15):
+        parameter = dict(parameter or {})
+        fehler = self.fehler.get((methode, parameter.get("chat_id"))) or self.fehler.get(methode)
+        if fehler:
+            raise fehler
+        self.anfragen.append((methode, parameter))  # nur erfolgreiche Anfragen
+        if methode == "getMe":
+            return {"id": 1, "is_bot": True, "first_name": "Netmon Test", "username": "netmon_test_bot"}
+        if methode == "getUpdates":
+            if parameter.get("timeout"):
+                time.sleep(0.05)  # Long-Polling andeuten, ohne die CPU zu belasten
+            updates, self.updates = self.updates, []
+            return updates
+        return {}
 
 
 class EinstellungenTest(unittest.TestCase):
@@ -182,10 +221,16 @@ class FensterTestBasis(unittest.TestCase):
         self.freigabe.set()
         self.addCleanup(self.freigabe.set)
         self.speicher = EinstellungsSpeicher(Path(tempfile.mkdtemp()))
+        QSettings().remove("oberflaeche")
+        self.autostart = XdgAutostart(self.speicher.ordner / "autostart", ["netmon", "--minimiert"])
         self.fenster = Hauptfenster(self.speicher, nm.konfiguration_auswerten(
             {"allgemein": {"fehlversuche_bis_alarm": 1}}, geraete_pflicht=False), pruefer=self.pruefer,
-            infobereich=self.MIT_INFOBEREICH)
+            infobereich=self.MIT_INFOBEREICH, zugang=self.zugang(), autostart=self.autostart,
+            telegram_fabrik=FakeTelegramApi)
         self.addCleanup(self.fenster.herunterfahren)
+
+    def zugang(self):
+        return None
 
     def pruefer(self, g, *_):
         self.freigabe.wait(5)
@@ -439,6 +484,383 @@ class EinzelinstanzTest(unittest.TestCase):
         self.assertTrue(instanz.sperren())
         instanz.freigeben()
         self.assertTrue(Einzelinstanz(ordner).sperren())  # nach dem Freigeben wieder frei
+
+
+class TelegramSpeicherTest(unittest.TestCase):
+    def setUp(self):
+        self.ordner = Path(tempfile.mkdtemp())
+        self.speicher = TelegramSpeicher(self.ordner)
+
+    def test_ohne_datei_nicht_eingerichtet(self):
+        self.assertEqual(self.speicher.laden(), TelegramZugang())
+
+    def test_speichern_und_laden(self):
+        zugang = TelegramZugang(TOKEN, [nm.TelegramChat(42, "Umut"), nm.TelegramChat(-100123)])
+        self.speicher.speichern(zugang)
+        self.assertEqual(self.speicher.laden(), zugang)
+        self.assertEqual(self.speicher.laden().chat_ids, [42, -100123])
+        self.assertEqual([p.name for p in self.ordner.iterdir()], ["telegram.json"])  # keine Reste
+        if os.name == "posix":
+            self.assertEqual(self.speicher.pfad.stat().st_mode & 0o777, 0o600, "nur für den Benutzer lesbar")
+
+    def test_beschaedigte_datei(self):
+        for inhalt in ("{kaputt", "[]", '{"token": "abc"}', '{"chats": [{"id": "42"}]}',
+                       '{"chats": [{"id": true}]}', '{"chats": 42}'):
+            with self.subTest(inhalt):
+                self.speicher.pfad.write_text(inhalt, encoding="utf-8")
+                with self.assertRaises(nm.KonfigFehler) as fehler:
+                    self.speicher.laden()
+                self.assertNotIn(TOKEN, str(fehler.exception))
+
+    def test_ungueltiger_token_wird_nicht_gespeichert(self):
+        with self.assertRaises(nm.KonfigFehler):
+            self.speicher.speichern(TelegramZugang("kein-token"))
+        self.assertFalse(self.speicher.pfad.exists())
+
+
+class AutostartTest(unittest.TestCase):
+    def setUp(self):
+        self.ordner = Path(tempfile.mkdtemp())
+
+    def test_linux_desktop_datei(self):
+        autostart = XdgAutostart(self.ordner / "autostart", ["/usr/bin/python3", "/opt/netmon/starten.py",
+                                                             "--minimiert"])
+        self.assertFalse(autostart.aktiv())
+        autostart.einschalten()
+        self.assertTrue(autostart.aktiv() and autostart.aktuell())
+        inhalt = autostart.pfad.read_text("utf-8")
+        self.assertIn("Exec=/usr/bin/python3 /opt/netmon/starten.py --minimiert\n", inhalt)
+        self.assertIn("Name=Netmon\n", inhalt)
+        # So schaltet z. B. GNOME einen Eintrag ab, ohne ihn zu löschen
+        autostart.pfad.write_text(inhalt + "Hidden=true\n", "utf-8")
+        self.assertFalse(autostart.aktiv())
+        autostart.setzen(True)
+        self.assertTrue(autostart.aktiv())
+        autostart.setzen(False)
+        self.assertFalse(autostart.pfad.exists())
+        autostart.ausschalten()  # schon aus: kein Fehler
+
+    def test_eintrag_wird_nach_dem_verschieben_aufgefrischt(self):
+        alt = XdgAutostart(self.ordner, ["/alter/ort/netmon", "--minimiert"])
+        alt.einschalten()
+        neu = XdgAutostart(self.ordner, ["/neuer/ort/netmon", "--minimiert"])
+        self.assertFalse(neu.aktuell())
+        self.assertTrue(neu.auffrischen())
+        self.assertIn("/neuer/ort/netmon", neu.pfad.read_text("utf-8"))
+        self.assertFalse(neu.auffrischen())
+        neu.ausschalten()
+        self.assertFalse(neu.auffrischen(), "ein abgeschalteter Autostart wird nicht wieder angelegt")
+        self.assertFalse(neu.pfad.exists())
+
+    def test_exec_zeile_maskiert_sonderzeichen(self):
+        self.assertEqual(desktop_exec(["/a/b", "--x"]), "/a/b --x")
+        self.assertEqual(desktop_exec(["/home/max/Meine Apps/netmon"]), '"/home/max/Meine Apps/netmon"')
+        self.assertEqual(desktop_exec(['/a/"b"$c']), r'"/a/\\"b\\"\\$c"')
+        self.assertEqual(desktop_exec(["/a/100%"]), "/a/100%%")
+
+    def test_macos_launch_agent(self):
+        import plistlib
+        autostart = MacAutostart(self.ordner / "LaunchAgents", ["/Applications/Netmon.app/Contents/MacOS/Netmon",
+                                                                "--minimiert"])
+        self.assertFalse(autostart.aktiv())
+        autostart.einschalten()
+        daten = plistlib.loads(autostart.pfad.read_bytes())
+        self.assertEqual(daten["ProgramArguments"][-1], "--minimiert")
+        self.assertTrue(daten["RunAtLoad"])
+        self.assertTrue(autostart.aktiv() and autostart.aktuell())
+        autostart.ausschalten()
+        self.assertFalse(autostart.aktiv())
+
+    def test_windows_registry(self):
+        registry = {}
+
+        class TestAutostart(WindowsAutostart):
+            def _lesen(self, schluessel):
+                return registry.get(schluessel)
+
+            def _schreiben(self, wert):
+                registry[self.SCHLUESSEL] = wert
+
+            def _loeschen(self, schluessel):
+                registry.pop(schluessel, None)
+
+        autostart = TestAutostart([r"C:\Program Files\Netmon\Netmon.exe", "--minimiert"])
+        self.assertFalse(autostart.aktiv())
+        autostart.einschalten()
+        self.assertEqual(registry[autostart.SCHLUESSEL], r'"C:\Program Files\Netmon\Netmon.exe" --minimiert')
+        self.assertTrue(autostart.aktiv())
+        registry[autostart.FREIGABE] = bytes([3]) + bytes(11)  # im Task-Manager deaktiviert
+        self.assertFalse(autostart.aktiv())
+        autostart.einschalten()
+        self.assertTrue(autostart.aktiv())
+        autostart.ausschalten()
+        self.assertEqual(registry, {})
+
+    def test_startbefehl(self):
+        befehl = startbefehl()
+        self.assertEqual(befehl[-1], "--minimiert")
+        self.assertTrue(Path(befehl[0]).exists())
+        self.assertTrue(befehl[1].endswith("starten.py"))
+
+
+class EinstellungsDialogTest(unittest.TestCase):
+    def dialog(self, konfig=None, zugang=None, autostart=None, infobereich=True):
+        konfig = konfig or nm.konfiguration_auswerten({}, geraete_pflicht=False)
+        dlg = EinstellungsDialog(None, konfig, zugang or TelegramZugang(), Oberflaeche(), autostart,
+                                 infobereich, FakeTelegramApi)
+        self.addCleanup(dlg.deleteLater)
+        return dlg
+
+    def test_werte_uebernehmen(self):
+        autostart = XdgAutostart(Path(tempfile.mkdtemp()), ["netmon"])
+        dlg = self.dialog(autostart=autostart)
+        self.assertEqual((dlg.intervall.value(), dlg.fehlversuche.value()), (60, 3))
+        self.assertEqual(dlg.fehlversuche.suffix(), " Fehlversuchen")
+        self.assertIn("3 Minuten", dlg.alarm_hinweis.text())
+        dlg.intervall.setValue(30)
+        dlg.fehlversuche.setValue(1)
+        self.assertEqual(dlg.fehlversuche.suffix(), " Fehlversuch")
+        self.assertIn("30 Sekunden", dlg.alarm_hinweis.text())
+        dlg.port_timeout.setValue(1.5)
+        dlg.autostart_box.setChecked(True)
+        dlg.desktop.setChecked(False)
+        dlg.telegram_aktiv.setChecked(False)
+        dlg.accept()
+        self.assertEqual(dlg.result(), QDialog.DialogCode.Accepted)
+        self.assertEqual(dlg.konfig_werte["intervall_sekunden"], 30)
+        self.assertEqual(dlg.konfig_werte["fehlversuche_bis_alarm"], 1)
+        self.assertEqual(dlg.konfig_werte["port_timeout_sekunden"], 1.5)
+        self.assertFalse(dlg.konfig_werte["telegram_aktiv"])
+        self.assertTrue(dlg.autostart_an)
+        self.assertEqual(dlg.oberflaeche, Oberflaeche(im_hintergrund=True, desktop_benachrichtigungen=False))
+
+    def test_genauere_werte_bleiben_erhalten(self):
+        konfig = nm.konfiguration_auswerten({"allgemein": {"intervall_sekunden": 7.5, "ping_timeout_sekunden": 1.5}},
+                                            geraete_pflicht=False)
+        dlg = self.dialog(konfig)
+        dlg.accept()
+        self.assertEqual(dlg.konfig_werte["intervall_sekunden"], 7.5)
+        self.assertEqual(dlg.konfig_werte["ping_timeout_sekunden"], 1.5)
+
+    def test_ohne_infobereich_und_autostart(self):
+        dlg = self.dialog(autostart=None, infobereich=False)
+        self.assertFalse(dlg.autostart_box.isEnabled())
+        self.assertFalse(dlg.hintergrund.isEnabled())
+        dlg.accept()
+        self.assertIsNone(dlg.autostart_an)
+
+    def test_token_pruefen(self):
+        dlg = self.dialog()
+        self.assertFalse(dlg.knopf_suchen.isEnabled())
+        dlg.token.setText("falsch")
+        self.assertIn("nicht wie ein Bot-Token", dlg.token_status.text())
+        dlg.token.setText(f"  {TOKEN} ")  # Leerzeichen vom Kopieren
+        self.assertTrue(dlg.knopf_suchen.isEnabled())
+        dlg._token_timer.setInterval(0)
+        self.assertTrue(warten_bis(lambda: "Verbunden" in dlg.token_status.text()))
+        self.assertIn("@netmon_test_bot", dlg.token_status.text())
+        self.assertEqual(dlg._bot_name, "netmon_test_bot")
+        self.assertFalse(dlg.test_knopf.isEnabled(), "ohne Empfänger keine Testnachricht")
+        dlg.accept()
+        self.assertEqual(dlg.zugang, TelegramZugang(TOKEN, []))
+
+    def test_abgelehnter_token(self):
+        class Abgelehnt(FakeTelegramApi):
+            def anfrage(self, methode, parameter=None, timeout=15):
+                raise nm.TelegramFehler("HTTP 401 Unauthorized", 401)
+
+        dlg = EinstellungsDialog(None, leere_konfiguration(), TelegramZugang(TOKEN), Oberflaeche(), None, True,
+                                 Abgelehnt)
+        self.addCleanup(dlg.deleteLater)
+        self.assertTrue(warten_bis(lambda: "kennt diesen Bot-Token nicht" in dlg.token_status.text()))
+
+    def test_ungueltiger_token_verhindert_speichern(self):
+        dlg = self.dialog()
+        dlg.token.setText("123:abc")
+        dlg.accept()
+        self.assertNotEqual(dlg.result(), QDialog.DialogCode.Accepted)
+        self.assertFalse(dlg.fehler.isHidden())
+        self.assertEqual(dlg.reiter.currentIndex(), EinstellungsDialog.REITER_TELEGRAM)
+
+    def test_chats_verwalten_und_testnachricht(self):
+        dlg = self.dialog(zugang=TelegramZugang(TOKEN, [nm.TelegramChat(42, "Umut")]))
+        self.assertEqual(dlg.chats.item(0).text(), "Umut (42)")
+        with mock.patch("netmon.einstellungen_dialog.QInputDialog.getText", return_value=("-100123", True)):
+            dlg.chat_eingeben()
+        with mock.patch("netmon.einstellungen_dialog.QInputDialog.getText", return_value=("42", True)):
+            dlg.chat_eingeben()  # schon vorhanden
+        with mock.patch("netmon.einstellungen_dialog.QInputDialog.getText", return_value=("abc", True)), \
+                mock.patch("netmon.einstellungen_dialog.QMessageBox.warning") as warnung:
+            dlg.chat_eingeben()
+        warnung.assert_called_once()
+        self.assertEqual([c.id for c in dlg._chat_liste()], [42, -100123])
+
+        # Testnachricht: an den einen Chat klappt es, der andere ist unbekannt
+        class TeilweiseFehler(FakeTelegramApi):
+            def __init__(self, token, chat_ids):
+                super().__init__(token, chat_ids)
+                self.fehler[("sendMessage", -100123)] = nm.TelegramFehler("HTTP 400 Bad Request: chat not found", 400)
+
+        self.assertTrue(warten_bis(lambda: "Verbunden" in dlg.token_status.text()))  # Token-Prüfung abwarten
+        dlg._fabrik = TeilweiseFehler
+        self.assertTrue(dlg.test_knopf.isEnabled())
+        dlg.test_senden()
+        self.assertTrue(warten_bis(lambda: "✗" in dlg.test_ergebnis.text()))
+        self.assertIn("Chat -100123: Chat nicht gefunden", dlg.test_ergebnis.text())
+        self.assertEqual([chat for chat, _ in FakeTelegramApi.letzte.gesendet], [42])
+
+        dlg._fabrik = FakeTelegramApi
+        dlg.test_senden()
+        self.assertTrue(warten_bis(lambda: "Gesendet an 2 Chats" in dlg.test_ergebnis.text()))
+
+        dlg.chats.setCurrentRow(0)
+        dlg.chats_entfernen()
+        dlg.accept()
+        self.assertEqual(dlg.zugang.chat_ids, [-100123])
+
+    def test_telegram_aus_sperrt_die_felder(self):
+        dlg = self.dialog()
+        dlg.telegram_aktiv.setChecked(False)
+        self.assertFalse(dlg.gruppe_bot.isEnabled())
+        dlg.telegram_aktiv.setChecked(True)
+        self.assertTrue(dlg.gruppe_bot.isEnabled())
+
+
+class ChatSucheDialogTest(unittest.TestCase):
+    def test_gefundenen_chat_uebernehmen(self):
+        telegram = FakeTelegramApi(TOKEN, [])
+        telegram.updates = [
+            {"update_id": 1, "message": {"chat": {"id": 42, "first_name": "Umut"}, "date": int(time.time())}},
+            {"update_id": 2, "message": {"chat": {"id": 7, "first_name": "Schon da"}, "date": int(time.time())}},
+        ]
+        dlg = ChatSucheDialog(None, telegram, "netmon_test_bot", vorhanden={7})
+        self.addCleanup(dlg.deleteLater)
+        self.assertFalse(dlg._uebernehmen.isEnabled())
+        self.assertTrue(warten_bis(lambda: dlg.liste.count() == 2))
+        self.assertIn("schon eingetragen", dlg.liste.item(1).text())
+        self.assertTrue(dlg._uebernehmen.isEnabled())
+        self.assertIn((42, nm.ChatSuche.BEGRUESSUNG.format(id=42)), telegram.gesendet)
+        dlg.accept()
+        self.assertEqual(dlg.ergebnis, [nm.TelegramChat(42, "Umut")])
+        self.assertTrue(dlg._abbruch.is_set(), "Suche endet mit dem Dialog")
+
+    def test_fehler_wird_angezeigt(self):
+        telegram = FakeTelegramApi(TOKEN, [])
+        telegram.fehler["getUpdates"] = nm.TelegramFehler("HTTP 401 Unauthorized", 401)
+        dlg = ChatSucheDialog(None, telegram)
+        self.addCleanup(dlg.deleteLater)
+        self.assertTrue(warten_bis(lambda: "kennt diesen Bot-Token nicht" in dlg.status.text()))
+        dlg.reject()
+
+
+class EinstellungenImFensterTest(FensterTestBasis):
+    MIT_INFOBEREICH = True
+
+    def zugang(self):
+        return TelegramZugang(TOKEN, [nm.TelegramChat(42, "Umut")])
+
+    def setUp(self):
+        super().setUp()
+        self.gemeldet = []
+        patcher = mock.patch.object(self.fenster.infobereich, "melden",
+                                    side_effect=lambda *a, **k: self.gemeldet.append(a))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def bedienen(self, aenderungen):
+        """Öffnet die Einstellungen, führt `aenderungen(dialog)` aus und speichert."""
+        f = self.fenster
+        beobachtet = {}
+
+        def exec_ersatz(dialog):
+            beobachtet["bot_waehrend_dialog"] = f._bot
+            aenderungen(dialog)
+            dialog.accept()
+            return dialog.result()
+
+        with mock.patch.object(EinstellungsDialog, "exec", exec_ersatz):
+            f.einstellungen_oeffnen()
+        return beobachtet
+
+    def test_telegram_beim_start(self):
+        f = self.fenster
+        self.assertIsInstance(f.monitor.telegram, FakeTelegramApi)
+        self.assertEqual(f.monitor.telegram.chat_ids, [42])
+        self.assertTrue(f._bot is not None and not f._bot.stopp.is_set())
+        self.assertTrue(warten_bis(lambda: any("gestartet" in t for _, t in f.monitor.telegram.gesendet)))
+        f.aktualisieren()
+        self.assertIn("Telegram aktiv", f.status_rechts.text())
+
+    def test_einstellungen_werden_gespeichert_und_sofort_genutzt(self):
+        f = self.fenster
+        alter_bot = f._bot
+
+        def aendern(dialog):
+            dialog.intervall.setValue(120)
+            dialog.fehlversuche.setValue(5)
+            dialog.befehle.setChecked(False)
+            dialog.autostart_box.setChecked(True)
+            with mock.patch("netmon.einstellungen_dialog.QInputDialog.getText", return_value=("99", True)):
+                dialog.chat_eingeben()
+
+        beobachtet = self.bedienen(aendern)
+        self.assertIsNone(beobachtet["bot_waehrend_dialog"], "Bot pausiert, solange die Einstellungen offen sind")
+        self.assertTrue(alter_bot.stopp.is_set())
+        self.assertEqual((f.monitor.konfig.intervall_sekunden, f.monitor.konfig.fehlversuche_bis_alarm), (120, 5))
+        gespeichert = self.speicher.laden()
+        self.assertEqual((gespeichert.intervall_sekunden, gespeichert.bot_befehle), (120, False))
+        self.assertEqual(f.telegram_speicher.laden().chat_ids, [42, 99])
+        self.assertEqual(f.monitor.telegram.chat_ids, [42, 99])
+        self.assertIsNone(f._bot, "ohne Befehle läuft kein Bot")
+        self.assertTrue(self.autostart.aktiv())
+        self.assertIn("Prüfintervall 120 s · Alarm nach 5 Fehlversuchen", f.status_rechts.text())
+
+    def test_telegram_ausschalten(self):
+        f = self.fenster
+        self.bedienen(lambda dialog: dialog.telegram_aktiv.setChecked(False))
+        self.assertIsNone(f.monitor.telegram)
+        self.assertIsNone(f._bot)
+        self.assertNotIn("Telegram", f.status_rechts.text())
+
+    def test_abbrechen_startet_den_bot_wieder(self):
+        f = self.fenster
+        with mock.patch.object(EinstellungsDialog, "exec", return_value=QDialog.DialogCode.Rejected):
+            f.einstellungen_oeffnen()
+        self.assertIsNotNone(f._bot)
+        self.assertFalse(f._bot.stopp.is_set())
+
+    def test_desktop_benachrichtigungen_abschalten(self):
+        f = self.fenster
+        self.bedienen(lambda dialog: dialog.desktop.setChecked(False))
+        self.assertFalse(Oberflaeche.laden().desktop_benachrichtigungen)
+        f._geraete_uebernehmen([geraet("NAS", "10.0.0.2")], "ok")
+        f.monitor.pruefrunde()
+        self.erreichbar["NAS"] = False
+        f.monitor.pruefrunde()
+        self.assertTrue(warten_bis(lambda: f._gemeldete_namen == ["NAS"]))
+        self.assertEqual(self.gemeldet, [])
+        self.assertTrue(warten_bis(lambda: any("NAS" in t for _, t in f.monitor.telegram.gesendet)),
+                        "Telegram meldet weiterhin")
+
+    def test_schliessen_ohne_hintergrund_beendet(self):
+        f = self.fenster
+        self.bedienen(lambda dialog: dialog.hintergrund.setChecked(False))
+        f.show()
+        with mock.patch("netmon.hauptfenster.QApplication.quit") as quit:
+            f.close()
+        quit.assert_called_once()
+        self.assertFalse(f._monitor_thread.is_alive() and not f.monitor.stopp.is_set())
+        self.assertTrue(f.monitor.stopp.is_set())
+        self.assertTrue(any("beendet" in t for _, t in f.monitor.telegram.gesendet), "Stoppnachricht")
+
+    def test_speicherfehler(self):
+        f = self.fenster
+        with mock.patch.object(self.speicher, "speichern", side_effect=OSError("Datenträger voll")), \
+                mock.patch("netmon.hauptfenster.QMessageBox.critical") as fehlermeldung:
+            self.bedienen(lambda dialog: dialog.intervall.setValue(300))
+        fehlermeldung.assert_called_once()
+        self.assertEqual(f.monitor.konfig.intervall_sekunden, 60)
+        self.assertIsNotNone(f._bot, "Telegram läuft mit den alten Einstellungen weiter")
 
 
 if __name__ == "__main__":

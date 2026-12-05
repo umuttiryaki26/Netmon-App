@@ -482,6 +482,121 @@ class LaufzeitAenderungTest(unittest.TestCase):
             self.monitor.stoppen()
             thread.join(timeout=2)
 
+    def test_neues_intervall_gilt_sofort(self):
+        with mock.patch.object(nm.Monitor, "MIN_ABSTAND_SEKUNDEN", 0):
+            self.monitor.konfig = replace_intervall(self.konfig, 3600)
+            thread = threading.Thread(target=self.monitor.laufen, daemon=True)
+            thread.start()
+            self.assertTrue(warten_bis(lambda: self.monitor.runden_beendet == 1))
+            self.assertGreater(self.monitor.naechste_runde, datetime.now() + timedelta(minutes=50))
+            # kürzeres Intervall: Die laufende Wartezeit wird neu berechnet (Minimum 1 s)
+            self.monitor.konfiguration_aktualisieren(replace_intervall(self.konfig, 1))
+            self.assertTrue(warten_bis(lambda: self.monitor.naechste_runde < datetime.now() + timedelta(seconds=2)))
+            self.assertEqual(self.monitor.runden_begonnen, 1, "Neu planen ist keine sofortige Prüfung")
+            self.assertTrue(warten_bis(lambda: self.monitor.runden_beendet == 2, 3))
+            self.monitor.stoppen()
+            thread.join(timeout=2)
+            self.assertFalse(thread.is_alive())
+
+
+class PollTelegram(FakeTelegram):
+    """Simuliert getUpdates: Der zweite Abruf hängt, bis `freigabe` gesetzt wird."""
+
+    def __init__(self, antwort=None, fehler=None):
+        super().__init__()
+        self.abrufe = 0
+        self.haengt = threading.Event()
+        self.freigabe = threading.Event()
+        self.antwort = antwort or []
+        self.fehler = fehler
+
+    def anfrage(self, methode, parameter=None, timeout=15):
+        assert methode == "getUpdates"
+        self.abrufe += 1
+        if self.abrufe == 1:
+            return []  # alte Nachrichten verwerfen
+        self.haengt.set()
+        self.freigabe.wait(5)
+        if self.fehler:
+            raise self.fehler
+        return self.antwort
+
+
+class TelegramBotStoppenTest(unittest.TestCase):
+    def setUp(self):
+        self.monitor = nm.Monitor(konfig_mit())
+        self.addCleanup(self.monitor.schliessen)
+
+    def test_antwort_nach_dem_stoppen_wird_verworfen(self):
+        telegram = PollTelegram(antwort=[{"update_id": 7, "message": {"chat": {"id": 42}, "text": "/stumm"}}])
+        bot = nm.TelegramBot(telegram, self.monitor)
+        thread = bot.starten()
+        self.assertTrue(telegram.haengt.wait(2))
+        bot.stoppen()
+        telegram.freigabe.set()
+        thread.join(timeout=2)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(telegram.gesendet, [])
+        self.assertIsNone(self.monitor.stumm_bis, "Befehl darf nach dem Stoppen nicht ausgeführt werden")
+        self.assertFalse(self.monitor.stopp.is_set(), "der Monitor läuft weiter")
+
+    def test_konflikt_nach_dem_stoppen_ohne_warnung(self):
+        telegram = PollTelegram(fehler=nm.TelegramFehler("HTTP 409 Conflict", 409))
+        bot = nm.TelegramBot(telegram, self.monitor)
+        thread = bot.starten()
+        self.assertTrue(telegram.haengt.wait(2))
+        with self.assertNoLogs("netmon", level="WARNING"):
+            bot.stoppen()
+            telegram.freigabe.set()
+            thread.join(timeout=2)
+        self.assertFalse(thread.is_alive())
+
+    def test_befehle_ohne_geraete(self):
+        monitor = nm.Monitor(nm.konfiguration_auswerten({}, geraete_pflicht=False))
+        self.addCleanup(monitor.schliessen)
+        bot = nm.TelegramBot(FakeTelegram(), monitor)
+        for befehl in ("/ping", "/ping NAS", "/pruefen", "/geraete"):
+            self.assertEqual(bot.antwort_fuer(befehl), nm.KEINE_GERAETE, befehl)
+        self.assertIn("0 online", bot.antwort_fuer("/status"))
+
+
+class ChatSucheTest(unittest.TestCase):
+    def update(self, nummer, chat, alter_sekunden=0):
+        return {"update_id": nummer, "message": {"chat": chat, "text": "/start",
+                                                 "date": int(time.time() - alter_sekunden)}}
+
+    def test_findet_chats_und_begruesst_sie(self):
+        telegram = FakeTelegram(chat_ids=[])
+        antworten = [
+            [self.update(1, {"id": 42, "type": "private", "first_name": "Umut", "username": "umut"}),
+             self.update(2, {"id": 42, "type": "private", "first_name": "Umut"}),  # derselbe Chat
+             self.update(3, {"id": 7, "type": "private", "first_name": "Alt"}, alter_sekunden=3600),
+             self.update(4, {"id": -100123, "type": "supergroup", "title": "Familie"})],
+            [self.update(5, {"id": 42, "type": "private", "first_name": "Umut"})],
+        ]
+        parameter = []
+
+        def anfrage(methode, werte=None, timeout=15):
+            parameter.append(dict(werte or {}))
+            return antworten.pop(0)
+
+        telegram.anfrage = anfrage
+        suche = nm.ChatSuche(telegram)
+        neu = suche.abrufen(timeout=1)
+        self.assertEqual(neu, [nm.TelegramChat(42, "Umut (@umut)"), nm.TelegramChat(-100123, "Familie")])
+        self.assertEqual([chat_id for chat_id, _ in telegram.gesendet], [42, -100123])
+        self.assertIn("ID 42", telegram.gesendet[0][1])
+        self.assertNotIn("offset", parameter[0])
+        self.assertEqual(suche.abrufen(timeout=1), [], "schon gefundene Chats nicht noch einmal melden")
+        self.assertEqual(parameter[1]["offset"], 5, "verarbeitete Nachrichten werden bestätigt")
+
+    def test_chat_namen(self):
+        self.assertEqual(nm.chat_name({"first_name": "Max", "last_name": "Muster"}), "Max Muster")
+        self.assertEqual(nm.chat_name({"username": "max"}), "@max")
+        self.assertEqual(nm.chat_name({}), "")
+        self.assertEqual(nm.TelegramChat(5).bezeichnung, "Chat 5")
+        self.assertEqual(nm.TelegramChat(5, "Max").bezeichnung, "Max (5)")
+
 
 def replace_intervall(konfig, sekunden):
     from dataclasses import replace

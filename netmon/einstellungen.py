@@ -7,6 +7,10 @@ Speicherort:
 
 Die Datei enthält dieselben Abschnitte wie config.toml des Konsolen-Skripts
 und wird mit derselben Prüfung eingelesen.
+
+Bot-Token und Chat-IDs für Telegram liegen getrennt davon in telegram.json im
+selben Ordner (nur für den eigenen Benutzer lesbar). So lässt sich
+einstellungen.json weitergeben, ohne den Token preiszugeben.
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ import json
 import os
 import sys
 import tempfile
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
@@ -23,6 +28,7 @@ from . import kern as nm
 from . import APP_NAME
 
 DATEINAME = "einstellungen.json"
+TELEGRAM_DATEINAME = "telegram.json"
 FORMAT_VERSION = 1
 
 
@@ -91,20 +97,7 @@ class EinstellungsSpeicher:
         nm.konfiguration_auswerten(monitor_daten, geraete_pflicht=False)  # wirft KonfigFehler
         inhalt = json.dumps({"version": FORMAT_VERSION, "monitor": monitor_daten}, ensure_ascii=False, indent=2)
 
-        self.ordner.mkdir(parents=True, exist_ok=True)
-        fd, hilfspfad = tempfile.mkstemp(prefix=".einstellungen-", suffix=".tmp", dir=self.ordner)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as datei:
-                datei.write(inhalt + "\n")
-                datei.flush()
-                os.fsync(datei.fileno())
-            os.replace(hilfspfad, self.pfad)
-        except BaseException:
-            try:
-                os.unlink(hilfspfad)
-            except OSError:
-                pass
-            raise
+        atomar_schreiben(self.pfad, inhalt + "\n")
 
     def beschaedigte_datei_sichern(self) -> Path | None:
         """Benennt eine unlesbare Einstellungsdatei um, damit neu begonnen werden kann."""
@@ -113,6 +106,84 @@ class EinstellungsSpeicher:
         ziel = self.pfad.with_name(f"{DATEINAME}.defekt-{datetime.now():%Y%m%d-%H%M%S}")
         os.replace(self.pfad, ziel)
         return ziel
+
+
+def atomar_schreiben(pfad: Path, inhalt: str) -> None:
+    """Schreibt erst eine Hilfsdatei und benennt sie dann um – ein Absturz beim
+    Schreiben kann die Datei so nie halb zerstören. Die Datei ist danach nur für
+    den eigenen Benutzer lesbar (mkstemp legt sie mit den Rechten 0600 an)."""
+    pfad.parent.mkdir(parents=True, exist_ok=True)
+    fd, hilfspfad = tempfile.mkstemp(prefix=f".{pfad.stem}-", suffix=".tmp", dir=pfad.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as datei:
+            datei.write(inhalt)
+            datei.flush()
+            os.fsync(datei.fileno())
+        os.replace(hilfspfad, pfad)
+    except BaseException:
+        try:
+            os.unlink(hilfspfad)
+        except OSError:
+            pass
+        raise
+
+
+# --- Telegram-Zugangsdaten ------------------------------------------------------
+
+@dataclass
+class TelegramZugang:
+    token: str = ""
+    chats: list[nm.TelegramChat] = field(default_factory=list)
+
+    @property
+    def chat_ids(self) -> list[int]:
+        return [chat.id for chat in self.chats]
+
+
+def token_gueltig(token: str) -> bool:
+    """Hat der Text das Format eines Bot-Tokens von @BotFather (123456:ABC-…)?"""
+    return nm.TOKEN_MUSTER.fullmatch(token) is not None
+
+
+class TelegramSpeicher:
+    """Bot-Token und Chat-IDs in telegram.json. Der Token wird nie geloggt."""
+
+    def __init__(self, ordner: Path):
+        self.pfad = Path(ordner) / TELEGRAM_DATEINAME
+
+    def laden(self) -> TelegramZugang:
+        """Gibt es noch keine Datei, ist Telegram nicht eingerichtet (leerer Zugang).
+        Wirft KonfigFehler, wenn die Datei beschädigt ist."""
+        try:
+            daten = json.loads(self.pfad.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return TelegramZugang()
+        except (OSError, ValueError) as fehler:
+            raise nm.KonfigFehler(f"'{self.pfad}' kann nicht gelesen werden: {fehler}") from None
+        if not isinstance(daten, dict):
+            raise nm.KonfigFehler(f"'{self.pfad}' hat ein unbekanntes Format.")
+        token = daten.get("token", "")
+        if not isinstance(token, str) or (token and not token_gueltig(token)):
+            raise nm.KonfigFehler(f"'{self.pfad}': Der Bot-Token hat ein ungültiges Format.")
+        chats: list[nm.TelegramChat] = []
+        roh = daten.get("chats", [])
+        for eintrag in roh if isinstance(roh, list) else [None]:
+            if not isinstance(eintrag, dict) or type(eintrag.get("id")) is not int \
+                    or not isinstance(eintrag.get("name", ""), str):
+                raise nm.KonfigFehler(f"'{self.pfad}': Ungültiger Eintrag bei den Chats: {eintrag!r}")
+            if eintrag["id"] not in {c.id for c in chats}:
+                chats.append(nm.TelegramChat(eintrag["id"], eintrag.get("name", "")))
+        return TelegramZugang(token, chats)
+
+    def speichern(self, zugang: TelegramZugang) -> None:
+        if zugang.token and not token_gueltig(zugang.token):
+            raise nm.KonfigFehler("Der Bot-Token hat ein ungültiges Format.")
+        inhalt = json.dumps({
+            "version": FORMAT_VERSION,
+            "token": zugang.token,
+            "chats": [{"id": c.id, "name": c.name} for c in zugang.chats],
+        }, ensure_ascii=False, indent=2)
+        atomar_schreiben(self.pfad, inhalt + "\n")
 
 
 def geraete_zusammenfuehren(vorhanden: list[nm.Geraet],
