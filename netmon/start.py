@@ -1,4 +1,8 @@
-"""Startpunkt der Desktop-App."""
+"""Startpunkt der Desktop-App.
+
+Aufruf:  python3 starten.py [--minimiert]
+  --minimiert   ohne Fenster starten, nur mit dem Symbol im Infobereich
+                (z. B. für den automatischen Start beim Anmelden)"""
 
 from __future__ import annotations
 
@@ -8,7 +12,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QLockFile
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -16,10 +20,21 @@ from . import kern as nm
 
 from . import APP_NAME, APP_VERSION
 from .einstellungen import EinstellungsSpeicher, leere_konfiguration
+from .einzelinstanz import Einzelinstanz
 from .hauptfenster import Hauptfenster
 from .symbole import app_icon
 
 log = logging.getLogger("netmon")
+
+
+class NetmonApp(QApplication):
+    # Das System oder der Benutzer möchte die App beenden (Abmelden, Dock-Menü, Strg+Q …)
+    beenden_angefordert = Signal()
+
+    def event(self, ereignis: QEvent) -> bool:
+        if ereignis.type() == QEvent.Type.Quit:
+            self.beenden_angefordert.emit()
+        return super().event(ereignis)
 
 
 def logging_einrichten(ordner: Path) -> None:
@@ -51,12 +66,14 @@ def einstellungen_laden(speicher: EinstellungsSpeicher) -> nm.Konfiguration:
         return leere_konfiguration()
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv if argv is None else argv)
+    minimiert = "--minimiert" in argv[1:]
     QApplication.setApplicationName(APP_NAME)
     QApplication.setOrganizationName(APP_NAME)
     QApplication.setApplicationVersion(APP_VERSION)
     QGuiApplication.setDesktopFileName("netmon")
-    app = QApplication(sys.argv)
+    app = NetmonApp(argv)
     app.setWindowIcon(app_icon())
 
     speicher = EinstellungsSpeicher()
@@ -67,12 +84,12 @@ def main() -> int:
         return 1
 
     # Nur eine Instanz gleichzeitig – sonst würden sich zwei Fenster gegenseitig die
-    # Einstellungen überschreiben. (Eine verwaiste Sperre nach einem Absturz erkennt
-    # Qt an der nicht mehr laufenden Prozess-ID.)
-    sperre = QLockFile(str(speicher.ordner / "app.lock"))
-    sperre.setStaleLockTime(0)
-    if not sperre.tryLock(200):
-        QMessageBox.information(None, APP_NAME, f"{APP_NAME} läuft bereits.")
+    # Einstellungen überschreiben. Ein zweiter Start holt stattdessen das Fenster
+    # der laufenden App nach vorne.
+    instanz = Einzelinstanz(speicher.ordner)
+    if not instanz.sperren():
+        if not instanz.vorhandene_aufrufen():
+            QMessageBox.information(None, APP_NAME, f"{APP_NAME} läuft bereits.")
         return 0
 
     logging_einrichten(speicher.ordner)
@@ -84,7 +101,22 @@ def main() -> int:
                                             "geprüft werden, erscheinen deshalb als nicht erreichbar.")
 
     fenster = Hauptfenster(speicher, konfig)
-    fenster.show()
+    app.beenden_angefordert.connect(fenster.beenden_vormerken)
+    app.aboutToQuit.connect(fenster.herunterfahren)  # auch wenn das Fenster gerade versteckt ist
+    instanz.aufgerufen.connect(fenster.zeigen)
+    if sys.platform == "darwin" and fenster.infobereich is not None:
+        # Klick auf das Dock-Symbol, während das Fenster versteckt ist → Fenster zeigen
+        app.applicationStateChanged.connect(
+            lambda zustand: fenster.zeigen()
+            if zustand == Qt.ApplicationState.ApplicationActive and not fenster.isVisible() else None)
+
+    if minimiert and fenster.infobereich is not None:
+        log.info("Im Hintergrund gestartet (nur Symbol im Infobereich)")
+    else:
+        if minimiert:
+            log.warning("Kein Infobereich verfügbar – das Fenster wird trotz --minimiert angezeigt")
+        fenster.show()
     code = app.exec()
-    sperre.unlock()
+    instanz.freigeben()
+    log.info("%s beendet", APP_NAME)
     return code

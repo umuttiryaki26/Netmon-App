@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import sys
 import threading
-from collections import Counter
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Callable
 
-from PySide6.QtCore import QEvent, QModelIndex, QSettings, QSortFilterProxyModel, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QModelIndex, QSettings, QSortFilterProxyModel, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QFont, QGuiApplication, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QMenu, QMessageBox, QPushButton, QSizePolicy, QStackedWidget, QTableView,
-    QToolBar, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QMainWindow, QMenu, QMessageBox, QPushButton, QSizePolicy, QStackedWidget, QSystemTrayIcon,
+    QTableView, QToolBar, QToolButton, QVBoxLayout, QWidget,
 )
 
 from . import kern as nm
@@ -23,25 +24,20 @@ from . import APP_BESCHREIBUNG, APP_NAME, APP_VERSION
 from .einstellungen import EinstellungsSpeicher, geraete_zusammenfuehren
 from .geraet_dialog import GeraetDialog
 from .hintergrund import im_hintergrund
+from .infobereich import Infobereich
 from .modell import (
     NAME_ROLLE, SORTIER_ROLLE, SPALTE_ADRESSE, SPALTE_HINWEIS, SPALTE_NAME, SPALTE_PRUEFUNG,
-    SPALTE_SEIT, SPALTE_STATUS, GeraeteModell, dauer_kurz,
+    SPALTE_SEIT, SPALTE_STATUS, GeraeteModell,
 )
 from .symbole import app_icon, dezent, linien_icon, punkt_pixmap, statusfarbe
+from .texte import (
+    benachrichtigung, geraete_anzahl, infobereich_ort, lage_beschreiben, nachtrag, naechster_morgen,
+    namen_aufzaehlen, uhrzeit_text,
+)
 
 REPO_URL = "https://github.com/umuttiryaki26/Netmon-App"
 
-
-def _namen(geraete: list[str], hoechstens: int = 3) -> str:
-    """['A', 'B', 'C', 'D'] → 'A, B, C und 1 weiteres'"""
-    if len(geraete) <= hoechstens:
-        return " und ".join([", ".join(geraete[:-1]), geraete[-1]]) if len(geraete) > 1 else geraete[0]
-    rest = len(geraete) - hoechstens
-    return f"{', '.join(geraete[:hoechstens])} und {rest} {'weiteres' if rest == 1 else 'weitere'}"
-
-
-def _geraete(anzahl: int) -> str:
-    return f"{anzahl} {'Gerät' if anzahl == 1 else 'Geräte'}"
+log = logging.getLogger("netmon")
 
 
 class SortierProxy(QSortFilterProxyModel):
@@ -131,13 +127,26 @@ class LeerAnsicht(QWidget):
 
 
 class Hauptfenster(QMainWindow):
+    # Brücke vom Prüf-Thread in den Oberflächen-Thread (Qt stellt Signale aus
+    # anderen Threads automatisch über die Ereignisschleife zu)
+    _meldungen_eingegangen = Signal(list)
+    _pause_beendet = Signal(list)
+
     def __init__(self, speicher: EinstellungsSpeicher, konfig: nm.Konfiguration,
-                 pruefer: Callable[[nm.Geraet, float, float], tuple[bool, str]] = nm.geraet_pruefen):
+                 pruefer: Callable[[nm.Geraet, float, float], tuple[bool, str]] = nm.geraet_pruefen,
+                 infobereich: bool | None = None):
+        """infobereich: Symbol im Infobereich anzeigen und beim Schließen im Hintergrund
+        weiterlaufen. None = automatisch, wenn das System einen Infobereich hat."""
         super().__init__()
         self.speicher = speicher
         self.monitor = nm.Monitor(konfig, pruefer=pruefer)
         self._angeforderte_runde: int | None = None
         self._geschlossen = False
+        self._beenden_angefordert = False
+        self._gemeldete_namen: list[str] = []  # Geräte der letzten Benachrichtigung
+        self._pause_stand: tuple | None = None
+        if infobereich is None:
+            infobereich = QSystemTrayIcon.isSystemTrayAvailable()
 
         self.setWindowTitle(f"{APP_NAME} – {APP_BESCHREIBUNG}")
         self.setWindowIcon(app_icon())
@@ -150,13 +159,19 @@ class Hauptfenster(QMainWindow):
         self.proxy.setFilterKeyColumn(-1)
 
         self._aktionen_erstellen()
-        self._menue_erstellen()
+        self._pause_menue_erstellen()
+        self._menue_erstellen(infobereich)
         self._werkzeugleiste_erstellen()
         self._inhalt_erstellen()
         self._statusleiste_erstellen()
+        self.infobereich = self._infobereich_erstellen() if infobereich else None
         self._icons_aktualisieren()
         self._fensterzustand_laden()
 
+        self._meldungen_eingegangen.connect(self._meldungen_anzeigen)
+        self._pause_beendet.connect(self._nachtrag_anzeigen)
+        self.monitor.bei_meldungen = self._meldungen_eingegangen.emit
+        self.monitor.bei_pausenende = self._pause_beendet.emit
         self._monitor_thread = threading.Thread(target=self.monitor.laufen, name="monitor", daemon=True)
         self._monitor_thread.start()
         self._timer = QTimer(self)
@@ -193,22 +208,42 @@ class Hauptfenster(QMainWindow):
         self.aktion_kopieren = self._aktion("Adresse kopieren", self.adresse_kopieren)
         self.aktion_importieren = self._aktion("Aus config.toml importieren …", self.importieren)
         self.aktion_ordner = self._aktion("Einstellungsordner öffnen", self.ordner_oeffnen)
-        self.aktion_beenden = self._aktion("Beenden", self.close, QKeySequence.StandardKey.Quit)
+        self.aktion_oeffnen = self._aktion(f"{APP_NAME} öffnen", self.zeigen)
+        self.aktion_fenster_schliessen = self._aktion("Fenster schließen", self.close, QKeySequence.StandardKey.Close)
+        self.aktion_beenden = self._aktion("Beenden", self.beenden, QKeySequence.StandardKey.Quit)
         self.aktion_beenden.setMenuRole(QAction.MenuRole.QuitRole)
         self.aktion_ueber = self._aktion(f"Über {APP_NAME}", self.ueber_anzeigen)
         self.aktion_ueber.setMenuRole(QAction.MenuRole.AboutRole)
 
-    def _menue_erstellen(self) -> None:
+    def _pause_menue_erstellen(self) -> None:
+        """Menü zum Pausieren der Benachrichtigungen (Werkzeugleiste, Menüleiste und Infobereich)."""
+        self.pause_menue = QMenu("Benachrichtigungen pausieren", self)
+        self.pause_info = self.pause_menue.addAction("")  # "Pausiert bis …", nur zur Information
+        self.pause_info.setEnabled(False)
+        self._pause_info_trenner = self.pause_menue.addSeparator()
+        for text, minuten in (("Für 30 Minuten", 30), ("Für 1 Stunde", 60), ("Für 4 Stunden", 240)):
+            # "_" fängt den Parameter "checked" von triggered ab, sonst landete er in m
+            self.pause_menue.addAction(self._aktion(
+                text, lambda _=False, m=minuten: self.pausieren(datetime.now() + timedelta(minutes=m))))
+        self.pause_menue.addAction(self._aktion("Bis 8:00 Uhr morgens", lambda: self.pausieren(naechster_morgen())))
+        self.pause_menue.addSeparator()
+        self.aktion_fortsetzen = self._aktion("Fortsetzen", self.fortsetzen)
+        self.pause_menue.addAction(self.aktion_fortsetzen)
+
+    def _menue_erstellen(self, mit_infobereich: bool) -> None:
         datei = self.menuBar().addMenu("&Datei")
         datei.addAction(self.aktion_hinzufuegen)
         datei.addAction(self.aktion_importieren)
         datei.addSeparator()
         datei.addAction(self.aktion_ordner)
         datei.addSeparator()
+        if mit_infobereich:  # sonst beendet schon das Schließen des Fensters die App
+            datei.addAction(self.aktion_fenster_schliessen)
         datei.addAction(self.aktion_beenden)
         geraete = self.menuBar().addMenu("&Geräte")
-        for aktion in (self.aktion_bearbeiten, self.aktion_entfernen, None, self.aktion_pruefen):
+        for aktion in (self.aktion_bearbeiten, self.aktion_entfernen, None, self.aktion_pruefen, None):
             geraete.addSeparator() if aktion is None else geraete.addAction(aktion)
+        geraete.addMenu(self.pause_menue)
         hilfe = self.menuBar().addMenu("&Hilfe")
         hilfe.addAction(self.aktion_ueber)
 
@@ -223,6 +258,14 @@ class Hauptfenster(QMainWindow):
             leiste.addAction(aktion)
         leiste.addSeparator()
         leiste.addAction(self.aktion_pruefen)
+
+        self.pause_knopf = QToolButton()
+        self.pause_knopf.setMenu(self.pause_menue)
+        self.pause_knopf.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.pause_knopf.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.pause_knopf.setAutoRaise(True)
+        self.pause_knopf.setToolTip("Benachrichtigungen pausieren oder fortsetzen")
+        leiste.addWidget(self.pause_knopf)
 
         platzhalter = QWidget()
         platzhalter.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -294,6 +337,16 @@ class Hauptfenster(QMainWindow):
         self.statusBar().addPermanentWidget(self.status_rechts)
         self.statusBar().setSizeGripEnabled(False)
 
+    def _infobereich_erstellen(self) -> Infobereich:
+        infobereich = Infobereich(self.aktion_oeffnen, self.aktion_pruefen, self.pause_menue,
+                                  self.aktion_beenden, self)
+        infobereich.activated.connect(self._infobereich_angeklickt)
+        infobereich.messageClicked.connect(self._benachrichtigung_angeklickt)
+        infobereich.show()
+        # Das Fenster zu schließen soll die App nicht beenden – das geht über "Beenden".
+        QApplication.setQuitOnLastWindowClosed(False)
+        return infobereich
+
     def _icons_aktualisieren(self) -> None:
         """Symbole in der Textfarbe des aktuellen Farbschemas (hell/dunkel) zeichnen."""
         farbe = self.palette().color(QPalette.ColorRole.WindowText)
@@ -304,6 +357,10 @@ class Hauptfenster(QMainWindow):
                              (self.aktion_kopieren, "kopieren")):
             aktion.setIcon(linien_icon(name, farbe, grau))
         self._suche_symbol.setIcon(linien_icon("suchen", self.palette().color(QPalette.ColorRole.PlaceholderText)))
+        self._glocke = linien_icon("glocke", farbe, grau)
+        self._glocke_aus = linien_icon("glocke_aus", farbe, grau)
+        self._pause_stand = None  # Symbol des Pause-Knopfs neu setzen
+        self._pause_anzeigen()
 
     def changeEvent(self, event: QEvent) -> None:
         if event.type() in (QEvent.Type.PaletteChange, QEvent.Type.ApplicationPaletteChange) \
@@ -318,46 +375,38 @@ class Hauptfenster(QMainWindow):
     def aktualisieren(self) -> None:
         zeilen = self.monitor.status_kopie()
         konfig = self.monitor.konfig
+        lage = lage_beschreiben(zeilen, konfig.fehlversuche_bis_alarm)
         self.modell.aktualisieren(zeilen, konfig.fehlversuche_bis_alarm)
         self.stapel.setCurrentWidget(self.tabelle if zeilen else self.leer)
         self.banner.setVisible(bool(zeilen))
         self.suche.setEnabled(bool(zeilen))
         if zeilen:
-            self._banner_aktualisieren(zeilen, konfig.fehlversuche_bis_alarm)
+            self.banner.setzen(lage.zustand, lage.titel, lage.text)
         self._statusleiste_aktualisieren(konfig, bool(zeilen))
         self._aktionen_aktualisieren()
+        pause = self._pause_anzeigen()
+        if self.infobereich is not None:
+            self.infobereich.anzeigen(lage, pause)
 
-    def _banner_aktualisieren(self, zeilen: list[tuple[nm.Geraet, nm.GeraetStatus]], schwelle: int) -> None:
-        anzahl = Counter(status.zustand for _, status in zeilen)
-        offline = [g.name for g, s in zeilen if s.zustand == nm.OFFLINE]
-        gestoert = [g.name for g, s in zeilen if s.zustand == nm.GESTOERT]
-        gesamt = len(zeilen)
+    def pausiert_bis(self) -> datetime | None:
+        """Ende der laufenden Pause oder None. (Eine abgelaufene Pause beendet der
+        Monitor erst bei der nächsten Runde – sie gilt hier schon als vorbei.)"""
+        bis = self.monitor.stumm_bis
+        return bis if bis is not None and bis > datetime.now() else None
 
-        if offline:
-            if len(offline) == 1:
-                status = next(s for _, s in zeilen if s.zustand == nm.OFFLINE)
-                titel = f"{offline[0]} ist nicht erreichbar"
-                seit = status.ausfall_seit or datetime.now()
-                text = (f"{status.grund[:1].upper()}{status.grund[1:]} – seit {nm.zeit_text(seit)} "
-                        f"({dauer_kurz(datetime.now() - seit)})")
-            else:
-                titel = f"{len(offline)} Geräte sind nicht erreichbar"
-                text = "Betroffen: " + _namen(offline)
-            if gestoert:
-                text += f" · Außerdem gestört: {_namen(gestoert)}"
-            self.banner.setzen(nm.OFFLINE, titel, text)
-        elif gestoert:
-            verb = "antwortet" if len(gestoert) == 1 else "antworten"
-            self.banner.setzen(nm.GESTOERT, "Störung wird beobachtet",
-                               f"{_namen(gestoert)} {verb} gerade nicht. Ein Alarm folgt erst, wenn "
-                               f"{schwelle} reguläre Prüfungen in Folge fehlschlagen.")
-        elif anzahl[nm.UNBEKANNT] == gesamt:
-            self.banner.setzen(nm.UNBEKANNT, "Erste Prüfung läuft …", f"{_geraete(gesamt)} werden geprüft.")
-        else:
-            text = f"{anzahl[nm.ONLINE]} von {_geraete(gesamt)} erreichbar"
-            if anzahl[nm.UNBEKANNT]:
-                text += f" · {anzahl[nm.UNBEKANNT]} noch nicht geprüft"
-            self.banner.setzen(nm.ONLINE, "Alles in Ordnung", text)
+    def _pause_anzeigen(self) -> str:
+        """Zeigt den Pause-Zustand an Knopf und Menü; gibt den Text für den Tooltip zurück."""
+        bis = self.pausiert_bis()
+        text = f"Benachrichtigungen pausiert bis {uhrzeit_text(bis)}" if bis else ""
+        if (bis, text) != self._pause_stand:
+            self._pause_stand = (bis, text)
+            self.pause_knopf.setText(f"Pausiert bis {uhrzeit_text(bis)}" if bis else "Benachrichtigungen")
+            self.pause_knopf.setIcon(self._glocke_aus if bis else self._glocke)
+            self.pause_info.setText(text)
+            self.pause_info.setVisible(bool(bis))
+            self._pause_info_trenner.setVisible(bool(bis))
+            self.aktion_fortsetzen.setEnabled(bool(bis))
+        return text
 
     def _statusleiste_aktualisieren(self, konfig: nm.Konfiguration, hat_geraete: bool) -> None:
         intervall = f"{konfig.intervall_sekunden:g}"
@@ -527,13 +576,13 @@ class Hauptfenster(QMainWindow):
             return
         liste, uebersprungen = geraete_zusammenfuehren(self.monitor.konfig.geraete, importiert.geraete)
         anzahl = len(importiert.geraete) - len(uebersprungen)
-        hinweis = (f"\n\nÜbersprungen, weil es den Namen schon gibt: {_namen([g.name for g in uebersprungen], 5)}"
+        hinweis = (f"\n\nÜbersprungen, weil es den Namen schon gibt: {namen_aufzaehlen([g.name for g in uebersprungen], 5)}"
                    if uebersprungen else "")
         if anzahl == 0:
             QMessageBox.information(self, "Keine neuen Geräte", f"Alle Geräte aus der Datei sind schon vorhanden.{hinweis}")
             return
-        if self._geraete_uebernehmen(liste, f"{_geraete(anzahl)} importiert"):
-            QMessageBox.information(self, "Import abgeschlossen", f"{_geraete(anzahl)} importiert.{hinweis}")
+        if self._geraete_uebernehmen(liste, f"{geraete_anzahl(anzahl)} importiert"):
+            QMessageBox.information(self, "Import abgeschlossen", f"{geraete_anzahl(anzahl)} importiert.{hinweis}")
 
     def ordner_oeffnen(self) -> None:
         self.speicher.ordner.mkdir(parents=True, exist_ok=True)
@@ -548,6 +597,77 @@ class Hauptfenster(QMainWindow):
             f"<p><a href='{REPO_URL}'>{REPO_URL}</a></p>"
             f"<p>Einstellungen: <code>{self.speicher.pfad}</code></p>",
         )
+
+    # =========================================================================
+    # Benachrichtigungen und Pause
+    # =========================================================================
+
+    def _meldungen_anzeigen(self, meldungen: list[nm.Meldung]) -> None:
+        titel, text = benachrichtigung(meldungen)
+        self._benachrichtigen(titel, text, meldungen)
+
+    def _nachtrag_anzeigen(self, meldungen: list[nm.Meldung]) -> None:
+        titel, text = nachtrag(meldungen)
+        self._benachrichtigen(titel, text, meldungen)
+
+    def _benachrichtigen(self, titel: str, text: str, meldungen: list[nm.Meldung]) -> None:
+        self.aktualisieren()
+        kritisch = any(m.ist_ausfall for m in meldungen)
+        # Beim Klick auf die Benachrichtigung wird das (erste ausgefallene) Gerät ausgewählt
+        self._gemeldete_namen = [m.name for m in meldungen if m.ist_ausfall] or [m.name for m in meldungen]
+        if self.infobereich is not None:
+            self.infobereich.melden(titel, text, kritisch)
+        elif kritisch:
+            QApplication.alert(self)  # ohne Infobereich: Eintrag in der Taskleiste hervorheben
+
+    def _benachrichtigung_angeklickt(self) -> None:
+        self.zeigen()
+        if self._gemeldete_namen:
+            self.suche.clear()
+            self._auswaehlen(self._gemeldete_namen[0])
+
+    def pausieren(self, bis: datetime) -> None:
+        self.monitor.stumm_schalten(bis)
+        log.info("Benachrichtigungen pausiert bis %s", f"{bis:%d.%m.%Y %H:%M}")
+        self.aktualisieren()
+        self.statusBar().showMessage(f"Benachrichtigungen pausiert bis {uhrzeit_text(bis)}", 5000)
+
+    def fortsetzen(self) -> None:
+        if self.monitor.stumm_bis is None:
+            return
+        log.info("Benachrichtigungen wieder eingeschaltet")
+        # Im Hintergrund: Das Nachreichen verpasster Meldungen kann Netzwerkzugriffe auslösen (Telegram).
+        im_hintergrund(self.monitor.laut_schalten, lambda _: self.aktualisieren(), self)
+        self.statusBar().showMessage("Benachrichtigungen sind wieder eingeschaltet", 5000)
+
+    # =========================================================================
+    # Hintergrundbetrieb
+    # =========================================================================
+
+    def zeigen(self) -> None:
+        """Holt das Fenster nach vorne (auch aus dem Hintergrund oder minimiert)."""
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _infobereich_angeklickt(self, grund: QSystemTrayIcon.ActivationReason) -> None:
+        if sys.platform == "darwin":
+            return  # auf dem Mac öffnet ein Klick das Menü
+        if grund in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.zeigen()
+
+    def _hintergrund_hinweis(self) -> None:
+        """Beim ersten Schließen erklären, dass die App weiterläuft."""
+        einstellungen = QSettings()
+        if einstellungen.value("hinweise/hintergrund", False, type=bool):
+            return
+        einstellungen.setValue("hinweise/hintergrund", True)
+        self._gemeldete_namen = []
+        self.infobereich.melden(
+            f"{APP_NAME} läuft im Hintergrund weiter",
+            f"Deine Geräte werden weiter überwacht. Du findest {APP_NAME} {infobereich_ort()}, "
+            "dort kannst du es auch beenden.", kritisch=False)
 
     # =========================================================================
     # Fensterzustand und Beenden
@@ -568,10 +688,36 @@ class Hauptfenster(QMainWindow):
         einstellungen.setValue("fenster/tabellenkopf", self.tabelle.horizontalHeader().saveState())
 
     def closeEvent(self, event) -> None:
-        if not self._geschlossen:
-            self._geschlossen = True
+        if self.infobereich is not None and not self._beenden_angefordert:
+            # Mit Infobereich bedeutet Schließen: im Hintergrund weiterlaufen
+            event.ignore()
             self._fensterzustand_speichern()
-            self._timer.stop()
-            self.monitor.stoppen()
-            self._monitor_thread.join(timeout=1.0)
+            self.hide()
+            self._hintergrund_hinweis()
+            return
+        self.herunterfahren()
         super().closeEvent(event)
+
+    def beenden_vormerken(self) -> None:
+        """Das System oder der Benutzer will die App beenden (z. B. Abmelden, Dock-Menü):
+        das Fenster darf sich dann wirklich schließen statt sich zu verstecken."""
+        self._beenden_angefordert = True
+
+    def beenden(self) -> None:
+        self.beenden_vormerken()
+        self.close()
+        QApplication.quit()
+
+    def herunterfahren(self) -> None:
+        """Hält die Überwachung an und räumt auf. Darf mehrfach aufgerufen werden."""
+        if self._geschlossen:
+            return
+        self._geschlossen = True
+        self._fensterzustand_speichern()
+        self._timer.stop()
+        if self.infobereich is not None:
+            self.infobereich.hide()
+        self.monitor.stoppen()
+        self._monitor_thread.join(timeout=1.0)
+        # Rückverweise lösen, damit das Fenster nicht über den Monitor am Leben bleibt
+        self.monitor.bei_meldungen = self.monitor.bei_pausenende = None

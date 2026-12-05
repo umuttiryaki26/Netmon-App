@@ -332,8 +332,11 @@ class GeraetStatus:
 @dataclass
 class Meldung:
     symbol: str  # nur für Telegram, im Log stehen keine Emojis
-    text: str
+    text: str    # vollständiger Text für Telegram und Log
     ist_ausfall: bool
+    name: str = ""     # Name des Geräts (für Oberflächen)
+    detail: str = ""   # kurzer Zusatz ohne Gerätenamen, z. B. "Keine Antwort auf Ping – seit 14:02"
+    zeitpunkt: datetime | None = None
 
 
 def dauer_text(dauer: timedelta) -> str:
@@ -371,7 +374,8 @@ def status_aktualisieren(geraet: Geraet, status: GeraetStatus, ok: bool, grund: 
         meldung = None
         if status.zustand == OFFLINE:
             dauer = dauer_text(jetzt - status.ausfall_seit) if status.ausfall_seit else "unbekannt"
-            meldung = Meldung("✅", f"{geraet.bezeichnung} ist wieder erreichbar (Ausfall: {dauer})", False)
+            meldung = Meldung("✅", f"{geraet.bezeichnung} ist wieder erreichbar (Ausfall: {dauer})", False,
+                              geraet.name, f"Ausfall: {dauer}", jetzt)
         status.zustand, status.fehler_in_folge, status.grund, status.ausfall_seit = ONLINE, 0, "", None
         if status.online_seit is None:
             status.online_seit = jetzt
@@ -390,10 +394,10 @@ def status_aktualisieren(geraet: Geraet, status: GeraetStatus, ok: bool, grund: 
     if status.fehler_in_folge >= schwelle:
         status.zustand = OFFLINE
         status.online_seit = None
+        seit = zeit_text(status.ausfall_seit, jetzt)
         return Meldung(
-            "🚨",
-            f"{geraet.bezeichnung} ist nicht erreichbar: {grund} (seit {zeit_text(status.ausfall_seit, jetzt)})",
-            True,
+            "🚨", f"{geraet.bezeichnung} ist nicht erreichbar: {grund} (seit {seit})", True,
+            geraet.name, f"{grund[:1].upper()}{grund[1:]} – seit {seit}", jetzt,
         )
     status.zustand = GESTOERT
     return None
@@ -503,11 +507,15 @@ class Monitor:
         self.naechste_runde: datetime | None = None
         self.runden_begonnen = 0   # Zähler für Oberflächen ("ist meine angeforderte Runde fertig?")
         self.runden_beendet = 0
-        # Wird nach jeder Prüfrunde mit den neuen Meldungen aufgerufen (z. B. von der Desktop-App).
+        # Rückrufe für Oberflächen (z. B. Desktop-Benachrichtigungen). Sie werden aus dem
+        # Prüf-Thread aufgerufen und müssen selbst für den Wechsel in ihren Thread sorgen.
+        # bei_meldungen: neue Meldungen einer Prüfrunde (nicht während einer Pause)
+        # bei_pausenende: die während der Pause zurückgehaltenen Meldungen
         self.bei_meldungen: Callable[[list[Meldung]], None] | None = None
+        self.bei_pausenende: Callable[[list[Meldung]], None] | None = None
         self._status_lock = threading.Lock()   # schützt self.konfig und self.status
         self._stumm_lock = threading.Lock()    # schützt stumm_bis und _verpasst
-        self._verpasst: list[str] = []         # während der Stummschaltung zurückgehaltene Meldungen
+        self._verpasst: list[Meldung] = []     # während der Stummschaltung zurückgehaltene Meldungen
         self._signal = threading.Condition()   # weckt die Hauptschleife (sofort prüfen / stoppen)
         self._jetzt_pruefen = False
         # Threads werden erst bei Bedarf gestartet, 32 ist nur die Obergrenze.
@@ -555,10 +563,7 @@ class Monitor:
         for meldung in meldungen:
             log.log(logging.ERROR if meldung.ist_ausfall else logging.INFO, meldung.text)
         if meldungen:
-            # Fallen mehrere Geräte gleichzeitig aus, kommt nur eine Nachricht.
-            self.benachrichtigen("\n".join(f"{m.symbol} {m.text}" for m in meldungen))
-            if self.bei_meldungen is not None:
-                self.bei_meldungen(meldungen)
+            self.melden(meldungen)
 
     def konfiguration_aktualisieren(self, konfig: Konfiguration) -> None:
         """Übernimmt eine geänderte Konfiguration im laufenden Betrieb. Der Status
@@ -668,23 +673,34 @@ class Monitor:
         self._verpasste_senden(verpasst)
         return False
 
-    def _verpasste_senden(self, verpasst: list[str]) -> None:
-        if verpasst and self.telegram is not None:
-            self.telegram.an_alle("🔔 Stummschaltung beendet – verpasste Meldungen:\n\n" + "\n".join(verpasst))
-
-    def benachrichtigen(self, text: str, auch_wenn_stumm: bool = False) -> None:
-        if self.telegram is None or not self.telegram.chat_ids:
+    def _verpasste_senden(self, verpasst: list[Meldung]) -> None:
+        if not verpasst:
             return
-        if not auch_wenn_stumm:
-            self.ist_stumm()  # beendet ggf. eine abgelaufene Stummschaltung
-            with self._stumm_lock:
-                if self.stumm_bis is not None:
-                    zeit = datetime.now().strftime("%H:%M")
-                    self._verpasst.extend(f"[{zeit}] {zeile}" for zeile in text.split("\n"))
-                    del self._verpasst[:-100]  # nicht unbegrenzt sammeln
-                    log.info("Alarme sind stummgeschaltet – Meldung wird nach der Pause nachgereicht")
-                    return
-        self.telegram.an_alle(text)
+        zeilen = [f"[{m.zeitpunkt:%H:%M}] {m.symbol} {m.text}" if m.zeitpunkt else f"{m.symbol} {m.text}"
+                  for m in verpasst]
+        self.benachrichtigen("🔔 Stummschaltung beendet – verpasste Meldungen:\n\n" + "\n".join(zeilen))
+        if self.bei_pausenende is not None:
+            self.bei_pausenende(verpasst)
+
+    def melden(self, meldungen: list[Meldung]) -> None:
+        """Gibt Meldungen an Telegram und die Oberfläche weiter oder hält sie während
+        einer Stummschaltung zurück. Fallen mehrere Geräte gleichzeitig aus, kommt
+        nur eine Nachricht."""
+        self.ist_stumm()  # beendet ggf. eine abgelaufene Stummschaltung
+        with self._stumm_lock:
+            if self.stumm_bis is not None:
+                self._verpasst.extend(meldungen)
+                del self._verpasst[:-100]  # nicht unbegrenzt sammeln
+                log.info("Alarme sind stummgeschaltet – Meldung wird nach der Pause nachgereicht")
+                return
+        self.benachrichtigen("\n".join(f"{m.symbol} {m.text}" for m in meldungen))
+        if self.bei_meldungen is not None:
+            self.bei_meldungen(meldungen)
+
+    def benachrichtigen(self, text: str) -> None:
+        """Schickt einen Text an alle eingetragenen Telegram-Chats (falls eingerichtet)."""
+        if self.telegram is not None and self.telegram.chat_ids:
+            self.telegram.an_alle(text)
 
     # --- Berichte -----------------------------------------------------------
 

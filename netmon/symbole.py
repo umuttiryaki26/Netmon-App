@@ -37,6 +37,8 @@ _PFADE = {
     "ordner": '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
     "kopieren": '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
     "suchen": '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>',
+    "glocke": '<path d="M6 16v-5a6 6 0 0 1 12 0v5l2 2H4z"/><path d="M10 21h4"/>',
+    "glocke_aus": '<path d="M8.5 5.1A6 6 0 0 1 18 11v4M6 11v5l-2 2h14"/><path d="M10 21h4M3 3l18 18"/>',
 }
 
 _APP_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
@@ -45,8 +47,11 @@ _APP_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   </linearGradient></defs>
   <rect x="3" y="3" width="58" height="58" rx="14" fill="url(#g)"/>
   <path d="M11 34h10l5-13 8 24 6-15 4 4h9" fill="none" stroke="#fff" stroke-width="5"
-        stroke-linecap="round" stroke-linejoin="round"/>
+        stroke-linecap="round" stroke-linejoin="round"/>{zusatz}
 </svg>"""
+
+# Farbiger Punkt unten rechts im App-Symbol (für das Symbol im Infobereich)
+_STATUS_PUNKT_SVG = '\n  <circle cx="48" cy="48" r="14" fill="{farbe}" stroke="#fff" stroke-width="4"/>'
 
 
 def dezent(widget) -> None:
@@ -99,12 +104,24 @@ def punkt_pixmap(farbe: QColor, groesse: int, faktor: float = 2.0) -> QPixmap:
     return pixmap
 
 
-def punkt_icon(farbe: QColor, groesse: int = 12) -> QIcon:
+def punkt_icon(farbe: QColor, groesse: int = 12, auch_deaktiviert: bool = False) -> QIcon:
+    """Farbiger Punkt. Mit auch_deaktiviert=True bleibt er auch in nicht anklickbaren
+    Menüeinträgen farbig (Qt würde ihn sonst grau zeichnen)."""
     icon = QIcon()
-    icon.addPixmap(punkt_pixmap(farbe, groesse, 1.0))
-    icon.addPixmap(punkt_pixmap(farbe, groesse, 2.0))
+    modi = (QIcon.Mode.Normal, QIcon.Mode.Disabled) if auch_deaktiviert else (QIcon.Mode.Normal,)
+    for modus in modi:
+        for faktor in (1.0, 2.0):
+            icon.addPixmap(punkt_pixmap(farbe, groesse, faktor), modus)
     return icon
 
 
 def app_icon() -> QIcon:
-    return _svg_icon(_APP_ICON_SVG)
+    return _svg_icon(_APP_ICON_SVG.format(zusatz=""))
+
+
+def status_app_icon(zustand: str) -> QIcon:
+    """App-Symbol für den Infobereich: bei Störung oder Ausfall mit farbigem Punkt."""
+    if zustand not in (nm.GESTOERT, nm.OFFLINE):
+        return app_icon()
+    zusatz = _STATUS_PUNKT_SVG.format(farbe=STATUSFARBEN[zustand])
+    return _svg_icon(_APP_ICON_SVG.format(zusatz=zusatz), (16, 20, 22, 24, 32, 48, 64))

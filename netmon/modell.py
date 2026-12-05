@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPersistentModelIndex, Qt
 from PySide6.QtGui import QFont
@@ -10,6 +10,7 @@ from PySide6.QtGui import QFont
 from . import kern as nm
 
 from .symbole import STATUS_RANG, STATUSTEXT, punkt_icon, statusfarbe
+from .texte import dauer_kurz
 
 SPALTE_STATUS, SPALTE_NAME, SPALTE_ADRESSE, SPALTE_PRUEFUNG, SPALTE_SEIT, SPALTE_HINWEIS = range(6)
 SPALTEN = ["Status", "Name", "Adresse", "Prüfung", "Seit", "Hinweis"]
@@ -26,11 +27,6 @@ def pruefung_text(geraet: nm.Geraet) -> str:
         art = "Port" if len(geraet.ports) == 1 else "Ports"
         teile.append(f"{art} {', '.join(map(str, geraet.ports))}")
     return " · ".join(teile)
-
-
-def dauer_kurz(dauer: timedelta) -> str:
-    """Höchstens zwei Einheiten: '3 Tg. 2 Std.', '1 Std. 12 Min.', '40 Sek.'"""
-    return " ".join(nm.dauer_text(dauer).split(" ")[:4])
 
 
 def _seit(status: nm.GeraetStatus) -> datetime | None:

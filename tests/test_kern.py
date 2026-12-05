@@ -96,6 +96,8 @@ class StatusLogikTest(unittest.TestCase):
         meldung = self.pruefen(False, 2)
         self.assertTrue(meldung.ist_ausfall)
         self.assertIn("seit 12:00", meldung.text)
+        self.assertEqual((meldung.name, meldung.detail), ("NAS", "Keine Antwort auf Ping – seit 12:00"))
+        self.assertEqual(meldung.zeitpunkt, self.t0 + timedelta(minutes=2))
         self.assertEqual(self.status.zustand, nm.OFFLINE)
         self.assertIsNone(self.pruefen(False, 3))  # kein zweiter Alarm
 
@@ -105,6 +107,7 @@ class StatusLogikTest(unittest.TestCase):
         meldung = self.pruefen(True, 90)
         self.assertFalse(meldung.ist_ausfall)
         self.assertIn("1 Std. 30 Min.", meldung.text)
+        self.assertEqual((meldung.name, meldung.detail), ("NAS", "Ausfall: 1 Std. 30 Min."))
         self.assertEqual(self.status.zustand, nm.ONLINE)
         self.assertIsNone(self.status.ausfall_seit)
 
@@ -201,6 +204,37 @@ class MonitorUndBotTest(unittest.TestCase):
         self.assertIn("🚨 Router (10.0.0.1) ist nicht erreichbar", nachtrag)
         self.assertIn("Alarme waren nicht", self.nachricht("/laut"))  # Nachtrag nur einmal
         self.assertEqual(sum("verpasste" in t for _, t in self.telegram.gesendet), 1)
+
+    def test_rueckrufe_fuer_oberflaechen(self):
+        erhalten, nachtrag = [], []
+        self.monitor.bei_meldungen = erhalten.append
+        self.monitor.bei_pausenende = nachtrag.append
+        self.erreichbar["NAS"] = False
+        self.monitor.pruefrunde()
+        self.monitor.pruefrunde()
+        self.assertEqual([[(m.name, m.ist_ausfall) for m in liste] for liste in erhalten], [[("NAS", True)]])
+
+        # Während der Pause kommt nichts an – danach gesammelt über bei_pausenende
+        self.monitor.stumm_schalten(datetime.now() + timedelta(minutes=5))
+        self.erreichbar["NAS"] = True
+        self.monitor.pruefrunde()
+        self.assertEqual(len(erhalten), 1)
+        self.assertTrue(self.monitor.laut_schalten())
+        self.assertEqual([[(m.name, m.ist_ausfall) for m in liste] for liste in nachtrag], [[("NAS", False)]])
+        self.assertIn("verpasste Meldungen", self.telegram.gesendet[-1][1])
+
+    def test_pause_ohne_telegram(self):
+        monitor = nm.Monitor(self.monitor.konfig, pruefer=self.fake_pruefer)
+        self.addCleanup(monitor.schliessen)
+        nachtrag = []
+        monitor.bei_pausenende = nachtrag.append
+        monitor.stumm_schalten(datetime.now() + timedelta(minutes=5))
+        self.erreichbar["Router"] = False
+        monitor.pruefrunde()
+        monitor.pruefrunde()
+        monitor.stumm_bis = datetime.now() - timedelta(seconds=1)  # Pause abgelaufen
+        self.assertFalse(monitor.ist_stumm())
+        self.assertEqual([m.name for m in nachtrag[0]], ["Router"])
 
     def test_abgelaufene_stummschaltung_reicht_nach(self):
         self.monitor.stumm_schalten(datetime.now() + timedelta(minutes=5))
