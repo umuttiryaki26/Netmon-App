@@ -5,8 +5,10 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -24,8 +26,10 @@ except ImportError:  # pragma: no cover
 if QApplication is not None:
     from netmon.einstellungen import EinstellungsSpeicher, geraete_zusammenfuehren, leere_konfiguration
     from netmon.geraet_dialog import GeraetDialog, ports_auswerten
-    from netmon.hauptfenster import Hauptfenster, _namen
-    from netmon.modell import SPALTE_STATUS, dauer_kurz
+    from netmon.einzelinstanz import Einzelinstanz
+    from netmon.hauptfenster import Hauptfenster
+    from netmon.modell import SPALTE_STATUS
+    from netmon.texte import dauer_kurz, namen_aufzaehlen as _namen
 
 APP = None
 
@@ -166,24 +170,33 @@ class GeraetDialogTest(unittest.TestCase):
             self.assertTrue(warten_bis(lambda: "Nicht erreichbar" in dlg.test_ergebnis.text()))
 
 
-class HauptfensterTest(unittest.TestCase):
+class FensterTestBasis(unittest.TestCase):
+    MIT_INFOBEREICH = False
+
     def setUp(self):
         patcher = mock.patch.object(nm.Monitor, "MIN_ABSTAND_SEKUNDEN", 0)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.erreichbar = {}
+        self.freigabe = threading.Event()  # gelöscht = Prüfungen warten (zum Beobachten von Zwischenständen)
+        self.freigabe.set()
+        self.addCleanup(self.freigabe.set)
         self.speicher = EinstellungsSpeicher(Path(tempfile.mkdtemp()))
         self.fenster = Hauptfenster(self.speicher, nm.konfiguration_auswerten(
-            {"allgemein": {"fehlversuche_bis_alarm": 1}}, geraete_pflicht=False), pruefer=self.pruefer)
-        self.addCleanup(self.fenster.close)
+            {"allgemein": {"fehlversuche_bis_alarm": 1}}, geraete_pflicht=False), pruefer=self.pruefer,
+            infobereich=self.MIT_INFOBEREICH)
+        self.addCleanup(self.fenster.herunterfahren)
 
     def pruefer(self, g, *_):
+        self.freigabe.wait(5)
         ok = self.erreichbar.get(g.name, True)
         return ok, "" if ok else "keine Antwort auf Ping"
 
     def zustaende(self):
         return {g.name: s.zustand for g, s in self.fenster.monitor.status_kopie()}
 
+
+class HauptfensterTest(FensterTestBasis):
     def test_leerer_start(self):
         self.assertIs(self.fenster.stapel.currentWidget(), self.fenster.leer)
         self.assertFalse(self.fenster.banner.isVisibleTo(self.fenster))
@@ -203,8 +216,10 @@ class HauptfensterTest(unittest.TestCase):
 
         # "Jetzt prüfen" zeigt die Störung sofort, löst aber keinen Alarm aus
         self.erreichbar["Drucker"] = False
+        self.freigabe.clear()
         f.jetzt_pruefen()
         self.assertEqual(f.status_links.text(), "Prüfe alle Geräte …")
+        self.freigabe.set()
         self.assertTrue(warten_bis(lambda: self.zustaende()["Drucker"] == nm.GESTOERT))
         self.assertTrue(warten_bis(lambda: (f.aktualisieren(), f.status_links.text())[1].startswith("Letzte Prüfung")))
         self.assertEqual(f.banner.titel.text(), "Störung wird beobachtet")
@@ -272,6 +287,158 @@ class HauptfensterTest(unittest.TestCase):
         self.fenster.close()
         self.fenster._monitor_thread.join(timeout=2)
         self.assertFalse(self.fenster._monitor_thread.is_alive())
+
+
+class HintergrundTest(FensterTestBasis):
+    """Symbol im Infobereich, Benachrichtigungen, Pause und Weiterlaufen im Hintergrund."""
+    MIT_INFOBEREICH = True
+
+    def setUp(self):
+        super().setUp()
+        QSettings().remove("hinweise/hintergrund")
+        self.gemeldet = []
+        patcher = mock.patch.object(self.fenster.infobereich, "melden",
+                                    side_effect=lambda *a, **k: self.gemeldet.append((a, k)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_schliessen_laeuft_im_hintergrund_weiter(self):
+        f = self.fenster
+        f.show()
+        self.assertFalse(QApplication.quitOnLastWindowClosed())
+        f.close()
+        self.assertFalse(f.isVisible())
+        self.assertTrue(f._monitor_thread.is_alive())
+        self.assertEqual(len(self.gemeldet), 1)
+        self.assertIn("läuft im Hintergrund weiter", self.gemeldet[0][0][0])
+        f.zeigen()
+        self.assertTrue(f.isVisible())
+        f.close()
+        self.assertEqual(len(self.gemeldet), 1)  # Hinweis nur beim ersten Mal
+
+        with mock.patch("netmon.hauptfenster.QApplication.quit") as quit:
+            f.beenden()
+        quit.assert_called_once()
+        f._monitor_thread.join(timeout=2)
+        self.assertFalse(f._monitor_thread.is_alive())
+        self.assertFalse(f.infobereich.isVisible())
+
+    def test_beenden_durch_das_system(self):
+        f = self.fenster
+        f.show()
+        f.beenden_vormerken()  # z. B. Abmelden oder "Beenden" im Dock
+        f.close()
+        f._monitor_thread.join(timeout=2)
+        self.assertFalse(f._monitor_thread.is_alive())
+
+    def test_benachrichtigung_bei_ausfall_und_klick(self):
+        f = self.fenster
+        f._geraete_uebernehmen([geraet("NAS", "10.0.0.2"), geraet("Drucker", "10.0.0.3")], "ok")
+        self.assertTrue(warten_bis(lambda: set(self.zustaende().values()) == {nm.ONLINE}))
+        self.erreichbar["Drucker"] = False
+        f.monitor.pruefrunde()  # aus dem Testthread – wie aus dem Prüf-Thread über ein Signal zugestellt
+        self.assertTrue(warten_bis(lambda: self.gemeldet))
+        (titel, text, kritisch), _ = self.gemeldet[-1]
+        self.assertEqual(titel, "Drucker ist nicht erreichbar")
+        self.assertIn("Keine Antwort auf Ping", text)
+        self.assertTrue(kritisch)
+        self.assertEqual(f.infobereich.status_aktion.text(), "Drucker ist nicht erreichbar")
+        self.assertIn("Drucker ist nicht erreichbar", f.infobereich.toolTip())
+
+        # Klick auf die Benachrichtigung zeigt das Fenster und wählt das Gerät aus
+        f.hide()
+        f.infobereich.messageClicked.emit()
+        self.assertTrue(f.isVisible())
+        self.assertEqual([g.name for g in f.ausgewaehlte_geraete()], ["Drucker"])
+
+        self.erreichbar["Drucker"] = True
+        f.monitor.pruefrunde()
+        self.assertTrue(warten_bis(lambda: self.gemeldet[-1][0][0] == "Drucker ist wieder erreichbar"))
+        f.aktualisieren()
+        self.assertEqual(f.infobereich.status_aktion.text(), "Alles in Ordnung")
+
+    def test_pause_haelt_benachrichtigungen_zurueck(self):
+        f = self.fenster
+        f._geraete_uebernehmen([geraet("NAS", "10.0.0.2")], "ok")
+        self.assertTrue(warten_bis(lambda: self.zustaende()["NAS"] == nm.ONLINE))
+        self.assertFalse(f.aktion_fortsetzen.isEnabled())
+        self.assertEqual(f.pause_knopf.text(), "Benachrichtigungen")
+
+        bis = datetime.now() + timedelta(hours=1)
+        f.pausieren(bis)
+        self.assertEqual(f.monitor.stumm_bis, bis)
+        self.assertTrue(f.pause_knopf.text().startswith("Pausiert bis "))
+        self.assertTrue(f.aktion_fortsetzen.isEnabled())
+        self.assertTrue(f.pause_info.isVisible())
+        self.assertIn("pausiert bis", f.infobereich.toolTip())
+
+        self.erreichbar["NAS"] = False
+        f.monitor.pruefrunde()
+        QApplication.processEvents()
+        self.assertEqual(self.gemeldet, [])  # während der Pause keine Benachrichtigung
+
+        f.fortsetzen()
+        self.assertTrue(warten_bis(lambda: self.gemeldet))
+        self.assertIn("Pause beendet – 1 Meldung", self.gemeldet[-1][0][0])
+        self.assertIn("NAS", self.gemeldet[-1][0][1])
+        self.assertTrue(warten_bis(lambda: f.pause_knopf.text() == "Benachrichtigungen"))
+        self.assertFalse(f.aktion_fortsetzen.isEnabled())
+
+    def test_pause_ueber_das_menue(self):
+        f = self.fenster
+        texte = [a.text() for a in f.pause_menue.actions() if a.text()]
+        self.assertEqual(texte, ["Für 30 Minuten", "Für 1 Stunde", "Für 4 Stunden", "Bis 8:00 Uhr morgens", "Fortsetzen"])
+        vorher = datetime.now()
+        next(a for a in f.pause_menue.actions() if a.text() == "Für 1 Stunde").trigger()
+        self.assertAlmostEqual((f.pausiert_bis() - vorher).total_seconds(), 3600, delta=5)
+        next(a for a in f.pause_menue.actions() if a.text() == "Bis 8:00 Uhr morgens").trigger()
+        self.assertEqual((f.pausiert_bis().hour, f.pausiert_bis().minute), (8, 0))
+        # Das Pause-Menü steckt auch im Menü des Symbols im Infobereich
+        self.assertIn(f.pause_menue.menuAction(), f.infobereich.menue.actions())
+
+    def test_abgelaufene_pause_gilt_als_beendet(self):
+        f = self.fenster
+        f.monitor.stumm_bis = datetime.now() - timedelta(seconds=1)
+        f.aktualisieren()
+        self.assertIsNone(f.pausiert_bis())
+        self.assertEqual(f.pause_knopf.text(), "Benachrichtigungen")
+
+    def test_symbol_zeigt_den_zustand(self):
+        f = self.fenster
+        f._geraete_uebernehmen([geraet("NAS", "10.0.0.2")], "ok")
+        self.erreichbar["NAS"] = False
+        f.monitor.pruefrunde()
+        f.aktualisieren()
+        self.assertEqual(f.infobereich._zustand, nm.OFFLINE)
+        self.assertFalse(f.infobereich.icon().isNull())
+
+
+class EinzelinstanzTest(unittest.TestCase):
+    def test_zweiter_start_holt_das_fenster(self):
+        ordner = Path(tempfile.mkdtemp())
+        erste = Einzelinstanz(ordner)
+        self.assertTrue(erste.sperren())
+        self.addCleanup(erste.freigeben)
+        aufrufe = []
+        erste.aufgerufen.connect(lambda: aufrufe.append(1))
+
+        zweite = Einzelinstanz(ordner)
+        self.assertFalse(zweite.sperren())
+        ergebnis = []
+        # Der zweite Start wartet blockierend; die erste Instanz antwortet über die Ereignisschleife
+        thread = threading.Thread(target=lambda: ergebnis.append(zweite.vorhandene_aufrufen(2000)))
+        thread.start()
+        self.assertTrue(warten_bis(lambda: aufrufe))
+        thread.join(3)
+        self.assertEqual(ergebnis, [True])
+
+    def test_ohne_laufende_instanz(self):
+        ordner = Path(tempfile.mkdtemp())
+        self.assertFalse(Einzelinstanz(ordner).vorhandene_aufrufen(200))
+        instanz = Einzelinstanz(ordner)
+        self.assertTrue(instanz.sperren())
+        instanz.freigeben()
+        self.assertTrue(Einzelinstanz(ordner).sperren())  # nach dem Freigeben wieder frei
 
 
 if __name__ == "__main__":
