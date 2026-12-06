@@ -462,7 +462,9 @@ class Telegram:
             raise TelegramFehler(
                 self._ohne_token(f"HTTP {fehler.code} {beschreibung}".strip()), fehler.code
             ) from None
-        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as fehler:
+        except urllib.error.URLError as fehler:  # z. B. kein Netz, Name nicht auflösbar
+            raise TelegramFehler(self._ohne_token(str(fehler.reason) or type(fehler).__name__)) from None
+        except (http.client.HTTPException, OSError, ValueError) as fehler:
             raise TelegramFehler(self._ohne_token(str(fehler) or type(fehler).__name__)) from None
         if not isinstance(inhalt, dict):
             raise TelegramFehler("unerwartete Antwort von Telegram")
@@ -481,6 +483,68 @@ class Telegram:
 
     def an_alle(self, text: str) -> bool:
         return all([self.senden(chat_id, text) for chat_id in self.chat_ids])
+
+
+@dataclass(frozen=True)
+class TelegramChat:
+    id: int
+    name: str = ""  # Name der Person oder der Gruppe (nur zur Anzeige)
+
+    @property
+    def bezeichnung(self) -> str:
+        return f"{self.name} ({self.id})" if self.name else f"Chat {self.id}"
+
+
+def chat_name(chat: dict) -> str:
+    """Anzeigename eines Telegram-Chats: Gruppentitel oder Vor-/Nachname (@Benutzername)."""
+    if chat.get("title"):
+        return str(chat["title"])
+    name = " ".join(str(chat[t]) for t in ("first_name", "last_name") if chat.get(t))
+    if chat.get("username"):
+        name = f"{name} (@{chat['username']})" if name else f"@{chat['username']}"
+    return name
+
+
+class ChatSuche:
+    """Hilft beim Einrichten: Wartet auf Nachrichten an den Bot und meldet, aus
+    welchen Chats sie kommen – so muss niemand seine Chat-ID selbst herausfinden.
+
+    Darf nicht gleichzeitig mit einem TelegramBot für denselben Token laufen
+    (Telegram liefert jede Nachricht nur an einen Abrufer)."""
+
+    BEGRUESSUNG = ("👋 Hallo von Netmon!\n\nDieser Chat (ID {id}) wurde gefunden. Bestätige ihn jetzt "
+                   "in den Einstellungen von Netmon, dann bekommst du hier die Meldungen.")
+
+    def __init__(self, telegram: Telegram, max_alter: timedelta = timedelta(minutes=10)):
+        self.telegram = telegram
+        self.max_alter = max_alter  # ältere, liegengebliebene Nachrichten zählen nicht
+        self.offset: int | None = None
+        self.gefunden: list[TelegramChat] = []
+
+    def abrufen(self, timeout: int = 10, begruessen: bool = True) -> list[TelegramChat]:
+        """Wartet bis zu `timeout` Sekunden auf Nachrichten. Gibt die neu gefundenen
+        Chats zurück und schickt ihnen (auf Wunsch) eine kurze Bestätigung."""
+        parameter: dict[str, Any] = {"timeout": timeout, "allowed_updates": json.dumps(["message"])}
+        if self.offset is not None:
+            parameter["offset"] = self.offset
+        updates = self.telegram.anfrage("getUpdates", parameter, timeout=timeout + 10) or []
+        grenze = time.time() - self.max_alter.total_seconds()
+        neu: list[TelegramChat] = []
+        bekannt = {c.id for c in self.gefunden}
+        for update in updates:
+            self.offset = update["update_id"] + 1  # bestätigt die Nachricht beim nächsten Abruf
+            nachricht = update.get("message") or {}
+            chat = nachricht.get("chat") or {}
+            if not isinstance(chat.get("id"), int) or nachricht.get("date", 0) < grenze:
+                continue
+            if chat["id"] not in bekannt:
+                bekannt.add(chat["id"])
+                neu.append(TelegramChat(chat["id"], chat_name(chat)))
+        self.gefunden.extend(neu)
+        if begruessen:
+            for gefunden in neu:
+                self.telegram.senden(gefunden.id, self.BEGRUESSUNG.format(id=gefunden.id))
+        return neu
 
 
 # =============================================================================
@@ -516,8 +580,9 @@ class Monitor:
         self._status_lock = threading.Lock()   # schützt self.konfig und self.status
         self._stumm_lock = threading.Lock()    # schützt stumm_bis und _verpasst
         self._verpasst: list[Meldung] = []     # während der Stummschaltung zurückgehaltene Meldungen
-        self._signal = threading.Condition()   # weckt die Hauptschleife (sofort prüfen / stoppen)
+        self._signal = threading.Condition()   # weckt die Hauptschleife (sofort prüfen / stoppen / neu planen)
         self._jetzt_pruefen = False
+        self._neu_planen = False               # Intervall geändert: Wartezeit neu berechnen
         # Threads werden erst bei Bedarf gestartet, 32 ist nur die Obergrenze.
         self._pool = ThreadPoolExecutor(max_workers=32, thread_name_prefix="pruefung")
 
@@ -582,8 +647,14 @@ class Monitor:
                     neuer_status[geraet.name] = self.status[treffer.name]
                 else:
                     neuer_status[geraet.name] = GeraetStatus()
+            intervall_geaendert = konfig.intervall_sekunden != self.konfig.intervall_sekunden
             self.konfig = konfig
             self.status = neuer_status
+        if intervall_geaendert:
+            # Die laufende Wartezeit gleich an das neue Intervall anpassen
+            with self._signal:
+                self._neu_planen = True
+                self._signal.notify_all()
 
     def status_kopie(self) -> list[tuple[Geraet, GeraetStatus]]:
         """Thread-sicherer Schnappschuss aller Geräte mit ihrem Status (für Oberflächen)."""
@@ -604,9 +675,19 @@ class Monitor:
         with self._signal:
             self._signal.notify_all()
 
-    def _warten(self, sekunden: float) -> None:
+    def _warten(self, beginn: float) -> None:
+        """Wartet bis zur nächsten regulären Runde (gerechnet ab `beginn` der letzten),
+        bis eine sofortige Prüfung angefordert oder der Monitor gestoppt wird. Ändert
+        sich währenddessen das Intervall, wird die Wartezeit neu berechnet."""
         with self._signal:
-            self._signal.wait_for(lambda: self._jetzt_pruefen or self.stopp.is_set(), timeout=sekunden)
+            while True:
+                rest = max(1.0, self.konfig.intervall_sekunden - (time.monotonic() - beginn))
+                self.naechste_runde = datetime.now() + timedelta(seconds=rest)
+                self._neu_planen = False
+                geweckt = self._signal.wait_for(
+                    lambda: self._jetzt_pruefen or self.stopp.is_set() or self._neu_planen, timeout=rest)
+                if not geweckt or self._jetzt_pruefen or self.stopp.is_set():
+                    return
 
     def laufen(self) -> None:
         """Hauptschleife: prüft im eingestellten Intervall, bis stopp gesetzt wird."""
@@ -629,9 +710,7 @@ class Monitor:
                     log.exception("Unerwarteter Fehler in der Prüfrunde")
                 finally:
                     self.runden_beendet += 1
-                rest = max(1.0, self.konfig.intervall_sekunden - (time.monotonic() - beginn))
-                self.naechste_runde = datetime.now() + timedelta(seconds=rest)
-                self._warten(rest)
+                self._warten(beginn)
                 abstand = self.MIN_ABSTAND_SEKUNDEN - (time.monotonic() - beginn)
                 if abstand > 0 and not self.stopp.is_set():
                     self.naechste_runde = datetime.now() + timedelta(seconds=abstand)
@@ -699,8 +778,9 @@ class Monitor:
 
     def benachrichtigen(self, text: str) -> None:
         """Schickt einen Text an alle eingetragenen Telegram-Chats (falls eingerichtet)."""
-        if self.telegram is not None and self.telegram.chat_ids:
-            self.telegram.an_alle(text)
+        telegram = self.telegram  # kann von der Oberfläche jederzeit ausgetauscht werden
+        if telegram is not None and telegram.chat_ids:
+            telegram.an_alle(text)
 
     # --- Berichte -----------------------------------------------------------
 
@@ -759,19 +839,24 @@ HILFE_TEXT = """🤖 Netmon – Befehle
 /laut – Alarme wieder einschalten
 /hilfe – diese Übersicht"""
 
+KEINE_GERAETE = "📋 Es sind noch keine Geräte eingetragen. Füge sie in der Netmon-App hinzu."
+
 
 class TelegramBot:
     """Fragt per Long-Polling neue Nachrichten ab und beantwortet Befehle.
 
-    Antwortet ausschließlich den in TELEGRAM_CHAT_ID eingetragenen Chats. Ist
-    noch keine Chat-ID eingetragen, läuft der Bot im Einrichtungsmodus und
-    nennt jedem, der ihm schreibt, seine Chat-ID.
+    Antwortet ausschließlich den eingetragenen Chats. Ist noch keine Chat-ID
+    eingetragen, läuft der Bot im Einrichtungsmodus und nennt jedem, der ihm
+    schreibt, seine Chat-ID.
     """
 
     def __init__(self, telegram: Telegram, monitor: Monitor):
         self.telegram = telegram
         self.monitor = monitor
         self.offset: int | None = None
+        # Eigener Stopp, damit die Oberfläche den Bot z. B. nach einem Token-Wechsel
+        # austauschen kann, ohne den Monitor anzuhalten
+        self.stopp = threading.Event()
         self.befehle: dict[str, Callable[[str], str]] = {
             "start": self.befehl_hilfe,
             "hilfe": self.befehl_hilfe,
@@ -796,9 +881,18 @@ class TelegramBot:
         thread.start()
         return thread
 
+    def stoppen(self) -> None:
+        """Beendet den Bot. Eine gerade laufende Abfrage (Long-Polling, bis 40 s) läuft
+        im Hintergrund aus; ihr Ergebnis wird verworfen."""
+        self.stopp.set()
+
+    @property
+    def gestoppt(self) -> bool:
+        return self.stopp.is_set() or self.monitor.stopp.is_set()
+
     def laufen(self) -> None:
         wartezeit = 5
-        while not self.monitor.stopp.is_set():
+        while not self.gestoppt:
             try:
                 if self.offset is None:
                     # Beim Start alte, liegengebliebene Befehle verwerfen – sonst würde
@@ -812,15 +906,19 @@ class TelegramBot:
                 )
                 wartezeit = 5
             except TelegramFehler as fehler:
+                if self.gestoppt:
+                    return  # z. B. 409, weil schon der Nachfolger mit demselben Token abfragt
                 if fehler.http_status == 409:
                     log.warning("Telegram-Bot: Ein anderes Programm ruft bereits Nachrichten für diesen "
-                                "Bot ab (läuft das Skript doppelt?)")
+                                "Bot ab (läuft z. B. das Terminal-Skript mit demselben Bot?)")
                 else:
                     log.warning("Telegram-Bot: Abruf fehlgeschlagen (%s) – neuer Versuch in %ss", fehler, wartezeit)
-                self.monitor.stopp.wait(wartezeit)
+                self.stopp.wait(wartezeit)
                 wartezeit = min(wartezeit * 2, 300)
                 continue
 
+            if self.gestoppt:
+                return  # während des Wartens beendet – Befehle nicht mehr ausführen
             for update in updates or []:
                 self.offset = update["update_id"] + 1
                 try:
@@ -875,7 +973,9 @@ class TelegramBot:
         # Bewusst ohne Einfluss auf den Alarm-Status: Sonst könnten mehrere /pruefen
         # kurz hintereinander die Fehlversuche hochzählen und einen Fehlalarm auslösen.
         geraete = self.monitor.konfig.geraete
-        ergebnisse = self.monitor.alle_testen()
+        if not geraete:
+            return KEINE_GERAETE
+        ergebnisse = self.monitor.alle_testen(geraete)
         erreichbar = sum(ok for ok, _ in ergebnisse)
         zeilen = [f"🔎 Sofortprüfung ({datetime.now().strftime('%d.%m. %H:%M')})",
                   f"{erreichbar} von {len(geraete)} erreichbar", ""]
@@ -884,8 +984,11 @@ class TelegramBot:
         return "\n".join(zeilen)
 
     def befehl_geraete(self, _: str) -> str:
-        zeilen = [f"📋 Überwachte Geräte ({len(self.monitor.konfig.geraete)})", ""]
-        for geraet in self.monitor.konfig.geraete:
+        geraete = self.monitor.konfig.geraete
+        if not geraete:
+            return KEINE_GERAETE
+        zeilen = [f"📋 Überwachte Geräte ({len(geraete)})", ""]
+        for geraet in geraete:
             pruefungen = (["Ping"] if geraet.ping else []) + [f"Port {p}" for p in geraet.ports]
             zeilen.append(f"• {geraet.bezeichnung}: {', '.join(pruefungen)}")
         return "\n".join(zeilen)
@@ -897,9 +1000,12 @@ class TelegramBot:
         return exakt or [g for g in geraete if suche in g.name.casefold()]
 
     def befehl_ping(self, argument: str) -> str:
-        namen = ", ".join(g.name for g in self.monitor.konfig.geraete)
+        geraete = self.monitor.konfig.geraete
+        if not geraete:
+            return KEINE_GERAETE
+        namen = ", ".join(g.name for g in geraete)
         if not argument:
-            return f"Bitte ein Gerät angeben, z. B. /ping {self.monitor.konfig.geraete[0].name}\nGeräte: {namen}"
+            return f"Bitte ein Gerät angeben, z. B. /ping {geraete[0].name}\nGeräte: {namen}"
         treffer = self.geraete_suchen(argument)
         if not treffer:
             return f"Kein Gerät „{argument}“ gefunden.\nGeräte: {namen}"

@@ -21,7 +21,9 @@ from PySide6.QtWidgets import (
 from . import kern as nm
 
 from . import APP_BESCHREIBUNG, APP_NAME, APP_VERSION
-from .einstellungen import EinstellungsSpeicher, geraete_zusammenfuehren
+from .autostart import Autostart, autostart_fuer_system
+from .einstellungen import EinstellungsSpeicher, TelegramSpeicher, TelegramZugang, geraete_zusammenfuehren
+from .einstellungen_dialog import EinstellungsDialog, Oberflaeche, TelegramFabrik
 from .geraet_dialog import GeraetDialog
 from .hintergrund import im_hintergrund
 from .infobereich import Infobereich
@@ -31,11 +33,12 @@ from .modell import (
 )
 from .symbole import app_icon, dezent, linien_icon, punkt_pixmap, statusfarbe
 from .texte import (
-    benachrichtigung, geraete_anzahl, infobereich_ort, lage_beschreiben, nachtrag, naechster_morgen,
-    namen_aufzaehlen, uhrzeit_text,
+    STOPP_NACHRICHT, benachrichtigung, geraete_anzahl, infobereich_ort, lage_beschreiben, nachtrag,
+    naechster_morgen, namen_aufzaehlen, start_nachricht, uhrzeit_text,
 )
 
 REPO_URL = "https://github.com/umuttiryaki26/Netmon-App"
+_SYSTEM = object()  # Standardwert: Autostart des laufenden Betriebssystems
 
 log = logging.getLogger("netmon")
 
@@ -134,11 +137,21 @@ class Hauptfenster(QMainWindow):
 
     def __init__(self, speicher: EinstellungsSpeicher, konfig: nm.Konfiguration,
                  pruefer: Callable[[nm.Geraet, float, float], tuple[bool, str]] = nm.geraet_pruefen,
-                 infobereich: bool | None = None):
+                 infobereich: bool | None = None, zugang: TelegramZugang | None = None,
+                 autostart: Autostart | None | object = _SYSTEM, telegram_fabrik: TelegramFabrik = nm.Telegram):
         """infobereich: Symbol im Infobereich anzeigen und beim Schließen im Hintergrund
-        weiterlaufen. None = automatisch, wenn das System einen Infobereich hat."""
+        weiterlaufen. None = automatisch, wenn das System einen Infobereich hat.
+        zugang: Bot-Token und Chat-IDs für Telegram (None = nicht eingerichtet).
+        autostart, telegram_fabrik: austauschbar für Tests."""
         super().__init__()
         self.speicher = speicher
+        self.telegram_speicher = TelegramSpeicher(speicher.ordner)
+        self.zugang = zugang or TelegramZugang()
+        self.autostart: Autostart | None = autostart_fuer_system() if autostart is _SYSTEM else autostart
+        self.oberflaeche = Oberflaeche.laden()
+        self._telegram_fabrik = telegram_fabrik
+        self._bot: nm.TelegramBot | None = None
+        self._einstellungs_dialog: EinstellungsDialog | None = None
         self.monitor = nm.Monitor(konfig, pruefer=pruefer)
         self._angeforderte_runde: int | None = None
         self._geschlossen = False
@@ -172,6 +185,9 @@ class Hauptfenster(QMainWindow):
         self._pause_beendet.connect(self._nachtrag_anzeigen)
         self.monitor.bei_meldungen = self._meldungen_eingegangen.emit
         self.monitor.bei_pausenende = self._pause_beendet.emit
+        self._telegram_starten()
+        if self.monitor.konfig.start_stopp_nachricht:
+            self._telegram_senden(start_nachricht(len(konfig.geraete)))
         self._monitor_thread = threading.Thread(target=self.monitor.laufen, name="monitor", daemon=True)
         self._monitor_thread.start()
         self._timer = QTimer(self)
@@ -208,6 +224,12 @@ class Hauptfenster(QMainWindow):
         self.aktion_kopieren = self._aktion("Adresse kopieren", self.adresse_kopieren)
         self.aktion_importieren = self._aktion("Aus config.toml importieren …", self.importieren)
         self.aktion_ordner = self._aktion("Einstellungsordner öffnen", self.ordner_oeffnen)
+        kuerzel = QKeySequence(QKeySequence.StandardKey.Preferences)
+        self.aktion_einstellungen = self._aktion(
+            "Einstellungen …", lambda: self.einstellungen_oeffnen(),  # ohne "checked" als Reiter-Nummer
+            kuerzel if not kuerzel.isEmpty() else QKeySequence("Ctrl+,"),
+            "Prüfintervall, Telegram, Autostart")
+        self.aktion_einstellungen.setMenuRole(QAction.MenuRole.PreferencesRole)
         self.aktion_oeffnen = self._aktion(f"{APP_NAME} öffnen", self.zeigen)
         self.aktion_fenster_schliessen = self._aktion("Fenster schließen", self.close, QKeySequence.StandardKey.Close)
         self.aktion_beenden = self._aktion("Beenden", self.beenden, QKeySequence.StandardKey.Quit)
@@ -235,6 +257,7 @@ class Hauptfenster(QMainWindow):
         datei.addAction(self.aktion_hinzufuegen)
         datei.addAction(self.aktion_importieren)
         datei.addSeparator()
+        datei.addAction(self.aktion_einstellungen)
         datei.addAction(self.aktion_ordner)
         datei.addSeparator()
         if mit_infobereich:  # sonst beendet schon das Schließen des Fensters die App
@@ -278,6 +301,11 @@ class Hauptfenster(QMainWindow):
                                                   QLineEdit.ActionPosition.LeadingPosition)
         leiste.addWidget(self.suche)
         QShortcut(QKeySequence.StandardKey.Find, self, activated=self._suche_fokussieren)
+        einstellungen_knopf = QToolButton()
+        einstellungen_knopf.setDefaultAction(self.aktion_einstellungen)
+        einstellungen_knopf.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        einstellungen_knopf.setAutoRaise(True)
+        leiste.addWidget(einstellungen_knopf)
         self.addToolBar(leiste)
 
     def _inhalt_erstellen(self) -> None:
@@ -339,7 +367,7 @@ class Hauptfenster(QMainWindow):
 
     def _infobereich_erstellen(self) -> Infobereich:
         infobereich = Infobereich(self.aktion_oeffnen, self.aktion_pruefen, self.pause_menue,
-                                  self.aktion_beenden, self)
+                                  self.aktion_einstellungen, self.aktion_beenden, self)
         infobereich.activated.connect(self._infobereich_angeklickt)
         infobereich.messageClicked.connect(self._benachrichtigung_angeklickt)
         infobereich.show()
@@ -354,7 +382,7 @@ class Hauptfenster(QMainWindow):
         for aktion, name in ((self.aktion_hinzufuegen, "hinzufuegen"), (self.aktion_bearbeiten, "bearbeiten"),
                              (self.aktion_entfernen, "entfernen"), (self.aktion_pruefen, "pruefen"),
                              (self.aktion_importieren, "importieren"), (self.aktion_ordner, "ordner"),
-                             (self.aktion_kopieren, "kopieren")):
+                             (self.aktion_kopieren, "kopieren"), (self.aktion_einstellungen, "einstellungen")):
             aktion.setIcon(linien_icon(name, farbe, grau))
         self._suche_symbol.setIcon(linien_icon("suchen", self.palette().color(QPalette.ColorRole.PlaceholderText)))
         self._glocke = linien_icon("glocke", farbe, grau)
@@ -410,8 +438,10 @@ class Hauptfenster(QMainWindow):
 
     def _statusleiste_aktualisieren(self, konfig: nm.Konfiguration, hat_geraete: bool) -> None:
         intervall = f"{konfig.intervall_sekunden:g}"
+        telegram = self.monitor.telegram
         self.status_rechts.setText(f"Prüfintervall {intervall} s · Alarm nach {konfig.fehlversuche_bis_alarm} "
-                                   f"Fehlversuch{'en' if konfig.fehlversuche_bis_alarm != 1 else ''}")
+                                   f"Fehlversuch{'en' if konfig.fehlversuche_bis_alarm != 1 else ''}"
+                                   + (" · Telegram aktiv" if telegram is not None and telegram.chat_ids else ""))
         if not hat_geraete:
             self.status_links.setText("Keine Geräte eingetragen")
             return
@@ -616,7 +646,8 @@ class Hauptfenster(QMainWindow):
         # Beim Klick auf die Benachrichtigung wird das (erste ausgefallene) Gerät ausgewählt
         self._gemeldete_namen = [m.name for m in meldungen if m.ist_ausfall] or [m.name for m in meldungen]
         if self.infobereich is not None:
-            self.infobereich.melden(titel, text, kritisch)
+            if self.oberflaeche.desktop_benachrichtigungen:
+                self.infobereich.melden(titel, text, kritisch)
         elif kritisch:
             QApplication.alert(self)  # ohne Infobereich: Eintrag in der Taskleiste hervorheben
 
@@ -639,6 +670,94 @@ class Hauptfenster(QMainWindow):
         # Im Hintergrund: Das Nachreichen verpasster Meldungen kann Netzwerkzugriffe auslösen (Telegram).
         im_hintergrund(self.monitor.laut_schalten, lambda _: self.aktualisieren(), self)
         self.statusBar().showMessage("Benachrichtigungen sind wieder eingeschaltet", 5000)
+
+    # =========================================================================
+    # Einstellungen und Telegram
+    # =========================================================================
+
+    def einstellungen_oeffnen(self, reiter: int = EinstellungsDialog.REITER_ALLGEMEIN) -> None:
+        if self._einstellungs_dialog is not None:  # z. B. noch einmal über den Infobereich aufgerufen
+            self._einstellungs_dialog.raise_()
+            self._einstellungs_dialog.activateWindow()
+            return
+        self.zeigen()
+        # Die Chat-Suche im Dialog ruft selbst Nachrichten ab – der Bot pausiert so lange
+        self._bot_stoppen()
+        dialog = EinstellungsDialog(self, self.monitor.konfig, self.zugang, self.oberflaeche, self.autostart,
+                                    self.infobereich is not None, self._telegram_fabrik)
+        dialog.reiter.setCurrentIndex(reiter)
+        self._einstellungs_dialog = dialog
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self._einstellungen_uebernehmen(dialog)
+        finally:
+            self._einstellungs_dialog = None
+            dialog.deleteLater()
+            if not self._geschlossen:
+                self._telegram_starten()
+                self.aktualisieren()
+
+    def _einstellungen_uebernehmen(self, dialog: EinstellungsDialog) -> None:
+        konfig = replace(self.monitor.konfig, **dialog.konfig_werte)
+        try:
+            self.speicher.speichern(konfig)
+        except (nm.KonfigFehler, OSError) as fehler:
+            QMessageBox.critical(self, "Speichern fehlgeschlagen",
+                                 f"Die Einstellungen konnten nicht gespeichert werden:\n\n{fehler}")
+            return
+        probleme: list[str] = []
+        if dialog.zugang != self.zugang:
+            try:
+                self.telegram_speicher.speichern(dialog.zugang)
+                self.zugang = dialog.zugang
+            except (nm.KonfigFehler, OSError) as fehler:
+                probleme.append(f"Telegram-Zugangsdaten: {fehler}")
+        if dialog.autostart_an is not None and self.autostart is not None:
+            try:
+                if dialog.autostart_an != self.autostart.aktiv():
+                    self.autostart.setzen(dialog.autostart_an)
+                    log.info("Autostart %s (%s)", "eingeschaltet" if dialog.autostart_an else "ausgeschaltet",
+                             self.autostart.ort)
+            except OSError as fehler:
+                probleme.append(f"Autostart: {fehler}")
+        self.oberflaeche = dialog.oberflaeche
+        self.oberflaeche.speichern()
+        self.monitor.konfiguration_aktualisieren(konfig)
+        log.info("Einstellungen gespeichert – Intervall %ss, Alarm nach %d Fehlversuch(en), Telegram %s",
+                 f"{konfig.intervall_sekunden:g}", konfig.fehlversuche_bis_alarm,
+                 "an" if konfig.telegram_aktiv and self.zugang.token else "aus")
+        self.aktualisieren()
+        if probleme:
+            QMessageBox.warning(self, "Nicht alles gespeichert",
+                                "Einige Einstellungen konnten nicht übernommen werden:\n\n" + "\n".join(probleme))
+        else:
+            self.statusBar().showMessage("Einstellungen gespeichert", 5000)
+
+    def _telegram_starten(self) -> None:
+        """Richtet Telegram nach den aktuellen Einstellungen (neu) ein: Meldungen und Bot."""
+        self._bot_stoppen()
+        konfig, zugang = self.monitor.konfig, self.zugang
+        if not (konfig.telegram_aktiv and zugang.token):
+            self.monitor.telegram = None
+            return
+        telegram = self._telegram_fabrik(zugang.token, zugang.chat_ids)
+        self.monitor.telegram = telegram
+        # Ohne Empfänger läuft der Bot im Einrichtungsmodus und nennt jedem seine Chat-ID
+        if konfig.bot_befehle or not zugang.chats:
+            self._bot = nm.TelegramBot(telegram, self.monitor)
+            self._bot.starten()
+
+    def _bot_stoppen(self) -> None:
+        if self._bot is not None:
+            self._bot.stoppen()
+            self._bot = None
+
+    def _telegram_senden(self, text: str) -> threading.Thread:
+        """Schickt einen Text an alle Empfänger, ohne die Oberfläche warten zu lassen."""
+        thread = threading.Thread(target=self.monitor.benachrichtigen, args=(text,),
+                                  name="telegram-senden", daemon=True)
+        thread.start()
+        return thread
 
     # =========================================================================
     # Hintergrundbetrieb
@@ -688,7 +807,7 @@ class Hauptfenster(QMainWindow):
         einstellungen.setValue("fenster/tabellenkopf", self.tabelle.horizontalHeader().saveState())
 
     def closeEvent(self, event) -> None:
-        if self.infobereich is not None and not self._beenden_angefordert:
+        if self.infobereich is not None and self.oberflaeche.im_hintergrund and not self._beenden_angefordert:
             # Mit Infobereich bedeutet Schließen: im Hintergrund weiterlaufen
             event.ignore()
             self._fensterzustand_speichern()
@@ -697,6 +816,10 @@ class Hauptfenster(QMainWindow):
             return
         self.herunterfahren()
         super().closeEvent(event)
+        if self.infobereich is not None and not self._beenden_angefordert:
+            # Weiterlaufen im Hintergrund ist abgeschaltet: Schließen beendet die App
+            # (mit Infobereich passiert das nicht von selbst, siehe setQuitOnLastWindowClosed)
+            QApplication.quit()
 
     def beenden_vormerken(self) -> None:
         """Das System oder der Benutzer will die App beenden (z. B. Abmelden, Dock-Menü):
@@ -717,7 +840,11 @@ class Hauptfenster(QMainWindow):
         self._timer.stop()
         if self.infobereich is not None:
             self.infobereich.hide()
+        self._bot_stoppen()
         self.monitor.stoppen()
+        if self.monitor.konfig.start_stopp_nachricht and self.monitor.telegram is not None:
+            # Kurz warten, damit die Nachricht noch rausgeht – aber nicht ewig ohne Netz
+            self._telegram_senden(STOPP_NACHRICHT).join(timeout=5.0)
         self._monitor_thread.join(timeout=1.0)
         # Rückverweise lösen, damit das Fenster nicht über den Monitor am Leben bleibt
         self.monitor.bei_meldungen = self.monitor.bei_pausenende = None

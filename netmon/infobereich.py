@@ -18,7 +18,8 @@ ANZEIGEDAUER_MS = 10_000
 
 
 class Infobereich(QSystemTrayIcon):
-    def __init__(self, oeffnen: QAction, pruefen: QAction, pause_menue: QMenu, beenden: QAction, parent=None):
+    def __init__(self, oeffnen: QAction, pruefen: QAction, pause_menue: QMenu, einstellungen: QAction,
+                 beenden: QAction, parent=None):
         super().__init__(parent)
         self._icons: dict[str, QIcon] = {}
         self._zustand: str | None = None
@@ -33,6 +34,7 @@ class Infobereich(QSystemTrayIcon):
         self.menue.addAction(pruefen)
         self.menue.addMenu(pause_menue)
         self.menue.addSeparator()
+        self.menue.addAction(einstellungen)
         self.menue.addAction(beenden)
         self.setContextMenu(self.menue)
 

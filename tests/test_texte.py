@@ -109,5 +109,33 @@ class PauseTest(unittest.TestCase):
         self.assertEqual(texte.naechster_morgen(datetime(2026, 12, 31, 22, 0)), datetime(2027, 1, 1, 8, 0))
 
 
+class EinstellungenTexteTest(unittest.TestCase):
+    def test_zeitspanne(self):
+        self.assertEqual(texte.zeitspanne_text(1), "1 Sekunde")
+        self.assertEqual(texte.zeitspanne_text(45), "45 Sekunden")
+        self.assertEqual(texte.zeitspanne_text(60), "1 Minute")
+        self.assertEqual(texte.zeitspanne_text(150), "2,5 Minuten")
+        self.assertEqual(texte.zeitspanne_text(7200), "2 Stunden")
+
+    def test_alarm_hinweis(self):
+        self.assertTrue(texte.alarm_hinweis(60, 3).startswith("Ein Ausfall wird spätestens nach etwa 3 Minuten"))
+        self.assertIn("bis zu 2 fehlgeschlagene Prüfungen", texte.alarm_hinweis(60, 3))
+        self.assertIn("Eine einzelne fehlgeschlagene Prüfung", texte.alarm_hinweis(60, 2))
+        self.assertIn("schon bei der ersten", texte.alarm_hinweis(30, 1))
+
+    def test_telegram_fehler(self):
+        def text(beschreibung, status):
+            return texte.telegram_fehler_text(nm.TelegramFehler(beschreibung, status))
+        self.assertIn("kennt diesen Bot-Token nicht", text("HTTP 401 Unauthorized", 401))
+        self.assertIn("Chat nicht gefunden", text("HTTP 400 Bad Request: chat not found", 400))
+        self.assertIn("blockiert", text("HTTP 403 Forbidden: bot was blocked by the user", 403))
+        self.assertIn("Internetverbindung", text("timed out", None))
+        self.assertIn("Fehler: HTTP 500", text("HTTP 500", 500))
+
+    def test_start_nachricht(self):
+        self.assertIn("überwacht 1 Gerät.", texte.start_nachricht(1))
+        self.assertIn("noch keine Geräte", texte.start_nachricht(0))
+
+
 if __name__ == "__main__":
     unittest.main()
