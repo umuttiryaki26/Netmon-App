@@ -232,8 +232,8 @@ TOKEN_MUSTER = re.compile(r"\d+:[A-Za-z0-9_-]{20,}")
 # =============================================================================
 
 
-def ping(host: str, timeout: float) -> bool:
-    """Schickt einen Ping. Funktioniert unter Linux, macOS, FreeBSD und Windows."""
+def ping_befehl(host: str, timeout: float) -> tuple[list[str], dict[str, Any]]:
+    """Befehl für einen einzelnen Ping und Zusatzangaben für subprocess (je nach System)."""
     system = platform.system()
     sekunden = max(1, math.ceil(timeout))
     extra: dict[str, Any] = {}
@@ -245,19 +245,30 @@ def ping(host: str, timeout: float) -> bool:
         befehl = ["ping", "-c", "1", "-t", str(sekunden), host]
     else:
         befehl = ["ping", "-c", "1", "-W", str(sekunden), host]
+    return befehl, extra
+
+
+def ping_erfolgreich(returncode: int | None, ausgabe: bytes) -> bool:
+    if returncode != 0:
+        return False
+    if platform.system() == "Windows":
+        # Windows meldet auch bei "Zielhost nicht erreichbar" Erfolg – nur eine
+        # echte Antwort enthält "TTL=".
+        return b"TTL=" in ausgabe.upper()
+    return True
+
+
+def ping(host: str, timeout: float) -> bool:
+    """Schickt einen Ping. Funktioniert unter Linux, macOS, FreeBSD und Windows."""
+    befehl, extra = ping_befehl(host, timeout)
     try:
         ergebnis = subprocess.run(
-            befehl, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=sekunden + 3, **extra
+            befehl, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=max(1, math.ceil(timeout)) + 3,
+            **extra,
         )
     except subprocess.TimeoutExpired:
         return False
-    if ergebnis.returncode != 0:
-        return False
-    if system == "Windows":
-        # Windows meldet auch bei "Zielhost nicht erreichbar" Erfolg – nur eine
-        # echte Antwort enthält "TTL=".
-        return b"TTL=" in ergebnis.stdout.upper()
-    return True
+    return ping_erfolgreich(ergebnis.returncode, ergebnis.stdout)
 
 
 def port_offen(host: str, port: int, timeout: float) -> bool:

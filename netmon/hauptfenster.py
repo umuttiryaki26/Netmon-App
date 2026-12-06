@@ -31,6 +31,7 @@ from .modell import (
     NAME_ROLLE, SORTIER_ROLLE, SPALTE_ADRESSE, SPALTE_HINWEIS, SPALTE_NAME, SPALTE_PRUEFUNG,
     SPALTE_SEIT, SPALTE_STATUS, GeraeteModell,
 )
+from .scan_dialog import ScanDialog
 from .symbole import app_icon, dezent, linien_icon, punkt_pixmap, statusfarbe
 from .texte import (
     STOPP_NACHRICHT, benachrichtigung, geraete_anzahl, infobereich_ort, lage_beschreiben, nachtrag,
@@ -94,7 +95,7 @@ class StatusBanner(QFrame):
 class LeerAnsicht(QWidget):
     """Wird angezeigt, solange noch keine Geräte eingetragen sind."""
 
-    def __init__(self, hinzufuegen: QAction, importieren: QAction, parent=None):
+    def __init__(self, durchsuchen: QAction, hinzufuegen: QAction, importieren: QAction, parent=None):
         super().__init__(parent)
         symbol = QLabel()
         symbol.setPixmap(app_icon().pixmap(72, 72))
@@ -104,19 +105,22 @@ class LeerAnsicht(QWidget):
         schrift.setWeight(QFont.Weight.DemiBold)
         titel.setFont(schrift)
         text = QLabel("Füge die Geräte hinzu, die überwacht werden sollen –\n"
-                      "zum Beispiel Router, NAS, Drucker oder Server.")
+                      "zum Beispiel Router, NAS, Drucker oder Server.\n"
+                      "Am schnellsten geht es, wenn Netmon dein Netzwerk durchsucht.")
         text.setAlignment(Qt.AlignmentFlag.AlignCenter)
         dezent(text)
 
-        knopf_neu = QPushButton("Gerät hinzufügen")
-        knopf_neu.setDefault(True)
+        self.knopf_scan = QPushButton("Netzwerk durchsuchen …")
+        self.knopf_scan.setDefault(True)
+        self.knopf_scan.clicked.connect(durchsuchen.trigger)
+        knopf_neu = QPushButton("Gerät von Hand hinzufügen")
         knopf_neu.clicked.connect(hinzufuegen.trigger)
         knopf_import = QPushButton("Aus config.toml importieren …")
         knopf_import.clicked.connect(importieren.trigger)
         knoepfe = QHBoxLayout()
         knoepfe.addStretch()
-        knoepfe.addWidget(knopf_neu)
-        knoepfe.addWidget(knopf_import)
+        for knopf in (self.knopf_scan, knopf_neu, knopf_import):
+            knoepfe.addWidget(knopf)
         knoepfe.addStretch()
 
         layout = QVBoxLayout(self)
@@ -152,6 +156,7 @@ class Hauptfenster(QMainWindow):
         self._telegram_fabrik = telegram_fabrik
         self._bot: nm.TelegramBot | None = None
         self._einstellungs_dialog: EinstellungsDialog | None = None
+        self._scan_dialog: ScanDialog | None = None
         self.monitor = nm.Monitor(konfig, pruefer=pruefer)
         self._angeforderte_runde: int | None = None
         self._geschlossen = False
@@ -212,6 +217,9 @@ class Hauptfenster(QMainWindow):
     def _aktionen_erstellen(self) -> None:
         self.aktion_hinzufuegen = self._aktion("Gerät hinzufügen", self.geraet_hinzufuegen,
                                                QKeySequence.StandardKey.New, "Neues Gerät überwachen")
+        self.aktion_durchsuchen = self._aktion("Netzwerk durchsuchen …", self.netzwerk_durchsuchen,
+                                               QKeySequence("Ctrl+Shift+N"), "Geräte im lokalen Netzwerk finden")
+        self.aktion_durchsuchen.setIconText("Netzwerk-Scan")
         self.aktion_bearbeiten = self._aktion("Bearbeiten", self.geraet_bearbeiten,
                                               QKeySequence("F2"), "Ausgewähltes Gerät bearbeiten")
         self.aktion_entfernen = self._aktion("Entfernen", self.geraete_entfernen,
@@ -255,6 +263,7 @@ class Hauptfenster(QMainWindow):
     def _menue_erstellen(self, mit_infobereich: bool) -> None:
         datei = self.menuBar().addMenu("&Datei")
         datei.addAction(self.aktion_hinzufuegen)
+        datei.addAction(self.aktion_durchsuchen)
         datei.addAction(self.aktion_importieren)
         datei.addSeparator()
         datei.addAction(self.aktion_einstellungen)
@@ -277,7 +286,8 @@ class Hauptfenster(QMainWindow):
         leiste.setFloatable(False)
         leiste.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         leiste.toggleViewAction().setEnabled(False)
-        for aktion in (self.aktion_hinzufuegen, self.aktion_bearbeiten, self.aktion_entfernen):
+        for aktion in (self.aktion_hinzufuegen, self.aktion_durchsuchen, self.aktion_bearbeiten,
+                       self.aktion_entfernen):
             leiste.addAction(aktion)
         leiste.addSeparator()
         leiste.addAction(self.aktion_pruefen)
@@ -310,7 +320,7 @@ class Hauptfenster(QMainWindow):
 
     def _inhalt_erstellen(self) -> None:
         self.banner = StatusBanner()
-        self.leer = LeerAnsicht(self.aktion_hinzufuegen, self.aktion_importieren)
+        self.leer = LeerAnsicht(self.aktion_durchsuchen, self.aktion_hinzufuegen, self.aktion_importieren)
 
         self.tabelle = QTableView()
         self.tabelle.setModel(self.proxy)
@@ -382,7 +392,8 @@ class Hauptfenster(QMainWindow):
         for aktion, name in ((self.aktion_hinzufuegen, "hinzufuegen"), (self.aktion_bearbeiten, "bearbeiten"),
                              (self.aktion_entfernen, "entfernen"), (self.aktion_pruefen, "pruefen"),
                              (self.aktion_importieren, "importieren"), (self.aktion_ordner, "ordner"),
-                             (self.aktion_kopieren, "kopieren"), (self.aktion_einstellungen, "einstellungen")):
+                             (self.aktion_kopieren, "kopieren"), (self.aktion_einstellungen, "einstellungen"),
+                             (self.aktion_durchsuchen, "radar")):
             aktion.setIcon(linien_icon(name, farbe, grau))
         self._suche_symbol.setIcon(linien_icon("suchen", self.palette().color(QPalette.ColorRole.PlaceholderText)))
         self._glocke = linien_icon("glocke", farbe, grau)
@@ -481,6 +492,28 @@ class Hauptfenster(QMainWindow):
             neu = dialog.ergebnis
             if self._geraete_uebernehmen(konfig.geraete + [neu], f"„{neu.name}“ hinzugefügt"):
                 self._auswaehlen(neu.name)
+
+    def netzwerk_durchsuchen(self) -> None:
+        if self._scan_dialog is not None:
+            self._scan_dialog.raise_()
+            self._scan_dialog.activateWindow()
+            return
+        self.zeigen()
+        dialog = ScanDialog(self, list(self.monitor.konfig.geraete))
+        self._scan_dialog = dialog
+        try:
+            angenommen = dialog.exec() == QDialog.DialogCode.Accepted
+        finally:
+            dialog.scan_abbrechen()  # exec() endet auch ohne done(), z. B. wenn die App beendet wird
+            self._scan_dialog = None
+            dialog.deleteLater()
+        neue = dialog.ergebnis
+        if not angenommen or not neue or self._geschlossen:
+            return
+        meldung = f"„{neue[0].name}“ hinzugefügt" if len(neue) == 1 else f"{geraete_anzahl(len(neue))} hinzugefügt"
+        if self._geraete_uebernehmen(self.monitor.konfig.geraete + neue, meldung):
+            self._auswaehlen(neue[0].name)
+            log.info("Netzwerk-Scan: %s übernommen", geraete_anzahl(len(neue)))
 
     def geraet_bearbeiten(self) -> None:
         auswahl = self.ausgewaehlte_geraete()
@@ -836,6 +869,8 @@ class Hauptfenster(QMainWindow):
         if self._geschlossen:
             return
         self._geschlossen = True
+        if self._scan_dialog is not None:  # z. B. über den Infobereich beendet, während ein Scan läuft
+            self._scan_dialog.reject()
         self._fensterzustand_speichern()
         self._timer.stop()
         if self.infobereich is not None:

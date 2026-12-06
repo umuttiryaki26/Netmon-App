@@ -2,14 +2,16 @@
 
 **Netmon** ist ein Netzwerk-Monitor als Desktop-App für **Linux, Windows und macOS**.
 Die App prüft regelmäßig per Ping und Port-Prüfung, ob die Geräte in deinem Netzwerk erreichbar sind,
-zum Beispiel Router, NAS, Drucker oder Server. Fällt etwas aus, meldet Netmon sich mit einer
-Desktop-Benachrichtigung und auf Wunsch **per Telegram aufs Handy**, auch wenn das Fenster
-geschlossen ist.
+zum Beispiel Router, NAS, Drucker oder Server. Die Geräte findet Netmon auf Wunsch selbst per
+**Netzwerk-Scan**. Fällt etwas aus, meldet Netmon sich mit einer Desktop-Benachrichtigung und auf
+Wunsch **per Telegram aufs Handy**, auch wenn das Fenster geschlossen ist.
 
 ![Hauptfenster von Netmon](docs/hauptfenster.png)
 
 <details>
-<summary>Weitere Ansichten: dunkles Farbschema, Geräte-Dialog und Einstellungen</summary>
+<summary>Weitere Ansichten: Netzwerk-Scan, dunkles Farbschema, Geräte-Dialog und Einstellungen</summary>
+
+![Netzwerk-Scan mit gefundenen Geräten](docs/netzwerk-scan.png)
 
 ![Hauptfenster im dunklen Farbschema](docs/hauptfenster-dunkel.png)
 
@@ -32,6 +34,8 @@ geschlossen ist.
 - **Statusübersicht** oben im Fenster: alles in Ordnung, Störung oder Ausfall auf einen Blick
 - **Gerätetabelle** mit Live-Status, Prüfart, Dauer des aktuellen Zustands und Fehlergrund.
   Sie ist sortierbar (z. B. Probleme zuerst) und durchsuchbar.
+- **Netzwerk-Scan:** findet die Geräte im Heimnetz mit Name, Hersteller und passender Prüfung
+  (siehe [unten](#netzwerk-scan))
 - Geräte **hinzufügen, bearbeiten und entfernen**, mit Eingabeprüfung, Vorschlägen für häufige Ports
   und einem Knopf **„Verbindung testen“**
 - Prüfung per **Ping** und/oder **TCP-Port**. Geräte, die keine Pings beantworten (z. B. Windows-PCs),
@@ -43,6 +47,39 @@ geschlossen ist.
 - **Import** einer `config.toml` aus der Terminal-Version
 - Passt sich dem **hellen und dunklen Farbschema** des Systems an
 - Merkt sich Fenstergröße und Spaltenbreiten und läuft immer nur einmal gleichzeitig
+
+### Netzwerk-Scan
+
+Über **Netzwerk durchsuchen …** (`Strg + Umschalt + N`, im Menü „Datei“, in der Werkzeugleiste und
+im noch leeren Fenster) findet Netmon die Geräte in deinem Netzwerk und schlägt vor, wie sie
+überwacht werden. In einem üblichen Heimnetz dauert das etwa 10 Sekunden.
+
+![Netzwerk-Scan: gefundene Geräte mit Hersteller, Diensten und Hinweisen](docs/netzwerk-scan.png)
+
+- Prüft alle Adressen des lokalen Netzes gleichzeitig per **Ping** und auf **typische Ports**
+  (Web, SSH, Windows-Freigabe, Remote Desktop, Drucker, Kamera, NAS …). So tauchen auch Geräte auf,
+  die keinen Ping beantworten.
+- Liest die **MAC-Adressen** aus der ARP-Tabelle des Systems und zeigt den **Hersteller**
+  (z. B. AVM, Synology, HP, Raspberry Pi). Das findet sogar Geräte, die gar nicht antworten.
+- Sucht die **Gerätenamen** beim Router (DNS), per Bonjour/mDNS (z. B. Apple-Geräte, NAS) und per
+  NetBIOS (Windows-PCs).
+- Schlägt für jedes Gerät einen **Namen** und die passende **Prüfung** vor: Ping, wenn das Gerät
+  darauf antwortet, sonst einen offenen Port (z. B. 445 bei Windows-PCs). Namen lassen sich vor dem
+  Übernehmen per Doppelklick ändern. Ankreuzen geht auch mit der **Leertaste**.
+- Nimmt auf Wunsch **Hostnamen** wie `drucker.fritz.box` statt IP-Adressen, wenn der Router den Namen
+  kennt. Dann klappt die Überwachung auch, wenn das Gerät später eine andere IP-Adresse bekommt.
+- Markiert Geräte, die **schon überwacht** werden, den **Router**, **diesen Computer** und Geräte mit
+  **privater MAC-Adresse** (meist Smartphones), deren IP-Adresse wechseln kann.
+
+Gut zu wissen:
+
+- Durchsucht werden nur private Netze (`192.168.x.x`, `10.x.x.x`, `172.16–31.x.x`) mit höchstens
+  1024 Adressen. Bei einem größeren Netz schlägt Netmon die 254 Adressen um deine eigene vor. Ein
+  anderes Netz kannst du oben im Fenster eintragen, z. B. `192.168.178.0/24`.
+- Der Scan braucht keine Administratorrechte, und die Überwachung läuft währenddessen weiter.
+- Smartphones im Standby antworten nicht immer. Fehlt ein Gerät, hilft oft **Erneut suchen**.
+- Scanne nur Netzwerke, die dir gehören oder für die du die Erlaubnis hast (in Firmen- oder
+  Hotelnetzen kann ein Scan Alarm auslösen).
 
 ### Im Hintergrund
 
@@ -144,18 +181,19 @@ python3 starten.py --minimiert
 
 ## Tastenkürzel
 
-| Kürzel         | Funktion                                |
-|----------------|-----------------------------------------|
-| `Strg + N`     | Gerät hinzufügen                        |
-| `F2` / `Enter` | ausgewähltes Gerät bearbeiten           |
-| `Entf`         | ausgewählte Geräte entfernen            |
-| `F5`           | alle Geräte jetzt prüfen                |
-| `Strg + F`     | Suche                                   |
-| `Strg + ,`     | Einstellungen                           |
-| `Strg + W`     | Fenster schließen (Netmon läuft weiter) |
-| `Strg + Q`     | Netmon beenden                          |
+| Kürzel                | Funktion                                |
+|-----------------------|-----------------------------------------|
+| `Strg + N`            | Gerät hinzufügen                        |
+| `Strg + Umschalt + N` | Netzwerk durchsuchen                    |
+| `F2` / `Enter`        | ausgewähltes Gerät bearbeiten           |
+| `Entf`                | ausgewählte Geräte entfernen            |
+| `F5`                  | alle Geräte jetzt prüfen                |
+| `Strg + F`            | Suche                                   |
+| `Strg + ,`            | Einstellungen                           |
+| `Strg + W`            | Fenster schließen (Netmon läuft weiter) |
+| `Strg + Q`            | Netmon beenden                          |
 
-(Auf dem Mac jeweils `⌘` statt `Strg`.)
+(Auf dem Mac jeweils `⌘` statt `Strg` und `⇧` statt `Umschalt`.)
 
 ## Wo die Einstellungen liegen
 
@@ -185,28 +223,33 @@ wieder abschalten, die Einstellungen zeigen dann den richtigen Stand:
    bei geschlossenem Fenster
 3. ✅ **Einstellungen:** Prüfintervall, Schwellen, Wartezeiten, Telegram mit Chat-Suche und
    Befehlen, Autostart
-4. **Netzwerk-Scan:** Geräte im Netzwerk automatisch finden
+4. ✅ **Netzwerk-Scan:** Geräte im Netzwerk finden, mit Hersteller, Namen und Vorschlag für die
+   Prüfung
 5. **Verlauf:** Ausfallhistorie und Diagramme zur Erreichbarkeit
 6. **Fertige Apps:** Installationspakete für Linux, Windows und macOS über GitHub Actions
 
 ## Projektaufbau
 
-| Datei / Ordner            | Inhalt                                                                     |
-|---------------------------|----------------------------------------------------------------------------|
-| `starten.py`              | Startet die App (`--minimiert`: nur mit Symbol im Infobereich)             |
-| `netmon/kern.py`          | Prüf-Kern ohne Oberfläche: Ping, Port-Prüfung, Alarmlogik, Pause, Telegram |
-| `netmon/hauptfenster.py`  | Hauptfenster mit Statusübersicht und Gerätetabelle                         |
-| `netmon/infobereich.py`   | Symbol im Infobereich und Desktop-Benachrichtigungen                       |
-| `netmon/texte.py`         | Texte für Statusübersicht, Infobereich, Benachrichtigungen und Telegram    |
-| `netmon/geraet_dialog.py` | Dialog zum Hinzufügen und Bearbeiten                                       |
-| `netmon/einstellungen_dialog.py` | Einstellungsfenster mit Telegram-Einrichtung und Chat-Suche         |
-| `netmon/einstellungen.py` | Speichert Einstellungen (JSON) und Telegram-Zugangsdaten                   |
-| `netmon/autostart.py`     | Automatischer Start beim Anmelden (Linux, Windows, macOS)                  |
-| `netmon/einzelinstanz.py` | Sorgt dafür, dass Netmon nur einmal läuft                                  |
-| `netmon/hintergrund.py`   | Führt Netzwerkzugriffe aus, ohne die Oberfläche einzufrieren               |
-| `netmon/modell.py`        | Tabellenmodell für die Gerätetabelle                                       |
-| `netmon/symbole.py`       | Statusfarben und Symbole                                                   |
-| `tests/`                  | Automatische Tests                                                         |
+| Datei / Ordner                   | Inhalt                                                                          |
+|----------------------------------|---------------------------------------------------------------------------------|
+| `starten.py`                     | Startet die App (`--minimiert`: nur mit Symbol im Infobereich)                  |
+| `netmon/kern.py`                 | Prüf-Kern ohne Oberfläche: Ping, Port-Prüfung, Alarmlogik, Pause, Telegram      |
+| `netmon/scan.py`                 | Netzwerk-Scan ohne Oberfläche: Adressen prüfen, ARP-Tabelle, Hersteller, Namen  |
+| `netmon/hauptfenster.py`         | Hauptfenster mit Statusübersicht und Gerätetabelle                              |
+| `netmon/infobereich.py`          | Symbol im Infobereich und Desktop-Benachrichtigungen                            |
+| `netmon/texte.py`                | Texte für Statusübersicht, Infobereich, Benachrichtigungen und Telegram         |
+| `netmon/geraet_dialog.py`        | Dialog zum Hinzufügen und Bearbeiten                                            |
+| `netmon/scan_dialog.py`          | Fenster „Netzwerk durchsuchen“                                                  |
+| `netmon/einstellungen_dialog.py` | Einstellungsfenster mit Telegram-Einrichtung und Chat-Suche                     |
+| `netmon/einstellungen.py`        | Speichert Einstellungen (JSON) und Telegram-Zugangsdaten                        |
+| `netmon/autostart.py`            | Automatischer Start beim Anmelden (Linux, Windows, macOS)                       |
+| `netmon/einzelinstanz.py`        | Sorgt dafür, dass Netmon nur einmal läuft                                       |
+| `netmon/hintergrund.py`          | Führt Netzwerkzugriffe aus, ohne die Oberfläche einzufrieren                    |
+| `netmon/modell.py`               | Tabellenmodell für die Gerätetabelle                                            |
+| `netmon/symbole.py`              | Statusfarben und Symbole                                                        |
+| `netmon/daten/`                  | Hersteller zu MAC-Adressen, aus dem öffentlichen OUI-Verzeichnis der IEEE       |
+| `werkzeuge/`                     | `hersteller_erzeugen.py` erzeugt die Herstellerliste aus einer neuen IEEE-Liste |
+| `tests/`                         | Automatische Tests                                                              |
 
 ## Tests
 

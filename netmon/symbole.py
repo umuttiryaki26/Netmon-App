@@ -41,6 +41,8 @@ _PFADE = {
     "glocke_aus": '<path d="M8.5 5.1A6 6 0 0 1 18 11v4M6 11v5l-2 2h14"/><path d="M10 21h4M3 3l18 18"/>',
     "einstellungen": '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
     "auge": '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+    "radar": '<path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M16.5 12a4.5 4.5 0 1 1-1.32-3.18"/>'
+             '<circle cx="12" cy="12" r="1.2"/><path d="M12.8 11.2L20 4"/>',
 }
 
 _APP_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">

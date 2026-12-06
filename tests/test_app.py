@@ -1,7 +1,9 @@
 """Tests für die Desktop-App. Laufen ohne Bildschirm (Qt "offscreen").
 Werden übersprungen, wenn PySide6 nicht installiert ist."""
 
+import ipaddress
 import json
+import socket
 import os
 import sys
 import tempfile
@@ -19,6 +21,7 @@ from netmon import kern as nm  # noqa: E402
 
 try:
     from PySide6.QtCore import QCoreApplication, QSettings, Qt
+    from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QDialog
 except ImportError:  # pragma: no cover
     QApplication = None
@@ -36,6 +39,8 @@ if QApplication is not None:
     from netmon.hauptfenster import Hauptfenster
     from netmon.modell import SPALTE_STATUS
     from netmon.texte import dauer_kurz, namen_aufzaehlen as _namen
+    from netmon import scan
+    from netmon.scan_dialog import SPALTE_HINWEIS, SPALTE_NAME, ScanDialog
 
 APP = None
 
@@ -861,6 +866,225 @@ class EinstellungenImFensterTest(FensterTestBasis):
         fehlermeldung.assert_called_once()
         self.assertEqual(f.monitor.konfig.intervall_sekunden, 60)
         self.assertIsNotNone(f._bot, "Telegram läuft mit den alten Einstellungen weiter")
+
+
+class FakeScan:
+    """Liefert vorgegebene Funde. `halt` (falls gesetzt) wird nach `halt_nach` Funden abgewartet."""
+
+    def __init__(self, netz, funde, fehler=None, halt=None, halt_nach=0):
+        self.netz, self.funde, self.fehler = netz, funde, fehler
+        self.halt, self.halt_nach = halt, halt_nach
+        self.abbruch = threading.Event()
+
+    def abbrechen(self):
+        self.abbruch.set()
+
+    def laufen(self, bei_fund, bei_fortschritt):
+        bei_fortschritt("Adressen werden geprüft …", 0, len(self.funde))
+        for nummer, fund in enumerate(self.funde):
+            if self.halt is not None and nummer == self.halt_nach:
+                while not (self.halt.is_set() or self.abbruch.is_set()):
+                    time.sleep(0.01)
+            if self.abbruch.is_set():
+                break
+            bei_fund(fund)
+            bei_fortschritt("Adressen werden geprüft …", nummer + 1, len(self.funde))
+        if self.fehler:
+            raise self.fehler
+        return list(self.funde)
+
+
+class ScanDialogTest(unittest.TestCase):
+
+    def setUp(self):
+        self.netze = [scan.NetzVorschlag(ipaddress.ip_network("10.0.0.0/24"), "10.0.0.0/24 – eth0", "10.0.0.5")]
+        self.erstellt = []
+
+    def dialog(self, funde, vorhandene=(), netze=None, aufgeloest=None, **optionen):
+        def fabrik(netz):
+            s = FakeScan(netz, funde, **optionen)
+            self.erstellt.append(s)
+            return s
+        d = ScanDialog(None, list(vorhandene), self.netze if netze is None else netze, scan_fabrik=fabrik,
+                       aufloesen=lambda geraete: aufgeloest or {})
+        self.addCleanup(d.deleteLater)
+        self.addCleanup(lambda: d._scan and d._scan.abbrechen())
+        return d
+
+    @staticmethod
+    def fertig(d):
+        return warten_bis(lambda: d._scan is None and d.start_knopf.text() == "Erneut suchen")
+
+    @staticmethod
+    def zeile(d, ip):
+        return d._zeilen[ip]
+
+    def ankreuzen(self, d, ip, name=None):
+        eintrag = d.tabelle.item(self.zeile(d, ip), SPALTE_NAME)
+        if name is not None:
+            eintrag.setText(name)
+        eintrag.setCheckState(Qt.CheckState.Checked)
+
+    def test_funde_anzeigen_und_uebernehmen(self):
+        funde = [scan.Fund("10.0.0.3", ports=[445, 3389], antwortet=True, name="pc.lan", hostname="pc.lan"),
+                 scan.Fund("10.0.0.1", ping=True, ports=[80], antwortet=True, router=True, hersteller="AVM"),
+                 scan.Fund("10.0.0.4", ping=True, antwortet=True, mac="DA:A1:19:00:00:01"),
+                 scan.Fund("10.0.0.2", ping=True, antwortet=True)]
+        d = self.dialog(funde, [geraet("NAS", "10.0.0.2")])
+        self.assertTrue(self.fertig(d))
+        self.assertEqual(self.erstellt[0].netz, ipaddress.ip_network("10.0.0.0/24"))
+        self.assertEqual([d.tabelle.item(z, 1).text() for z in range(4)],
+                         ["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"])  # nach IP sortiert
+        self.assertEqual([d.tabelle.item(z, SPALTE_NAME).text() for z in range(4)],
+                         ["Router", "NAS", "pc", "Gerät 10.0.0.4"])
+        self.assertIn("4 Geräte gefunden", d.status.text())
+
+        # Schon überwachte Geräte sind ausgegraut und nicht wählbar
+        ueberwacht = d.tabelle.item(self.zeile(d, "10.0.0.2"), SPALTE_NAME)
+        self.assertFalse(ueberwacht.flags() & Qt.ItemFlag.ItemIsUserCheckable)
+        self.assertIn("wird schon überwacht", d.tabelle.item(self.zeile(d, "10.0.0.2"), SPALTE_HINWEIS).text())
+        self.assertIn("kein Ping – Prüfung über Port 445",
+                      d.tabelle.item(self.zeile(d, "10.0.0.3"), SPALTE_HINWEIS).text())
+        self.assertIn("private MAC-Adresse", d.tabelle.item(self.zeile(d, "10.0.0.4"), SPALTE_HINWEIS).text())
+
+        self.assertFalse(d.hinzufuegen_knopf.isEnabled())
+        # Die Leertaste setzt und entfernt das Häkchen – in jeder Spalte der Zeile
+        d.tabelle.setCurrentCell(self.zeile(d, "10.0.0.4"), 3)
+        QTest.keyClick(d.tabelle, Qt.Key.Key_Space)
+        self.assertEqual(d.hinzufuegen_knopf.text(), "1 Gerät hinzufügen")
+        QTest.keyClick(d.tabelle, Qt.Key.Key_Space)
+        self.assertFalse(d.hinzufuegen_knopf.isEnabled())
+        self.ankreuzen(d, "10.0.0.1", name="nas")  # gibt es schon (Groß-/Kleinschreibung egal)
+        self.ankreuzen(d, "10.0.0.3")
+        self.assertEqual(d.hinzufuegen_knopf.text(), "2 Geräte hinzufügen")
+        d.accept()
+        self.assertEqual(d.result(), QDialog.DialogCode.Accepted)
+        self.assertEqual(d.ergebnis, [geraet("nas (2)", "10.0.0.1"), geraet("pc", "pc.lan", [445], ping=False)])
+
+        d.hostnamen.setChecked(False)
+        self.assertEqual(d.geraete_erstellen()[1].host, "10.0.0.3")
+
+    def test_ueberwacht_auch_ueber_hostnamen(self):
+        funde = [scan.Fund("10.0.0.7", ping=True, antwortet=True, name="nas.fritz.box", hostname="nas.fritz.box")]
+        d = self.dialog(funde, [geraet("Mein NAS", "NAS.fritz.box.")])
+        self.assertTrue(self.fertig(d))
+        self.assertEqual(d.tabelle.item(0, SPALTE_NAME).text(), "Mein NAS")
+        self.assertIn("wird schon überwacht", d.tabelle.item(0, SPALTE_HINWEIS).text())
+
+    def test_ueberwacht_ueber_aufgeloesten_hostnamen(self):
+        """Wird ein Gerät per Name überwacht, erkennt der Dialog es schon an der IP-Adresse."""
+        funde = [scan.Fund("10.0.0.7", ping=True, antwortet=True)]
+        d = self.dialog(funde, [geraet("Mein NAS", "nas.fritz.box")], aufgeloest={"10.0.0.7": "Mein NAS"})
+        self.assertTrue(self.fertig(d))
+        self.assertTrue(warten_bis(lambda: d.tabelle.item(0, SPALTE_NAME).text() == "Mein NAS"))
+        self.assertEqual(d.tabelle.item(0, SPALTE_HINWEIS).text(), "wird schon überwacht")
+
+    def test_hostnamen_aufloesen(self):
+        from netmon.scan_dialog import hostnamen_aufloesen
+        antworten = {"nas.fritz.box": ("nas.fritz.box", [], ["10.0.0.7"])}
+
+        def gethostbyname_ex(host):
+            if host not in antworten:
+                raise socket.gaierror("unbekannt")
+            return antworten[host]
+        with mock.patch("socket.gethostbyname_ex", side_effect=gethostbyname_ex) as aufruf:
+            ergebnis = hostnamen_aufloesen([geraet("NAS", "nas.fritz.box"), geraet("Weg", "gibt-es-nicht.lan"),
+                                            geraet("Router", "10.0.0.1"), geraet("V6", "fe80::1%eth0")])
+        self.assertEqual(ergebnis, {"10.0.0.7": "NAS"})
+        self.assertEqual(aufruf.call_count, 2)  # IP-Adressen werden nicht aufgelöst
+
+    def test_eigene_namen_bleiben_bei_ergaenzungen(self):
+        halt = threading.Event()
+        funde = [scan.Fund("10.0.0.8", ping=True, antwortet=True), scan.Fund("10.0.0.9", ping=True, antwortet=True),
+                 scan.Fund("10.0.0.8", ping=True, antwortet=True, name="fernseher.lan"),
+                 scan.Fund("10.0.0.9", ping=True, antwortet=True, name="laptop.lan")]
+        d = self.dialog(funde, halt=halt, halt_nach=2)
+        self.assertTrue(warten_bis(lambda: d.tabelle.rowCount() == 2))
+        d.tabelle.item(self.zeile(d, "10.0.0.8"), SPALTE_NAME).setText("Wohnzimmer-TV")
+        halt.set()
+        self.assertTrue(self.fertig(d))
+        self.assertEqual(d.tabelle.item(self.zeile(d, "10.0.0.8"), SPALTE_NAME).text(), "Wohnzimmer-TV")
+        self.assertEqual(d.tabelle.item(self.zeile(d, "10.0.0.9"), SPALTE_NAME).text(), "laptop")
+
+    def test_abbrechen(self):
+        halt = threading.Event()
+        funde = [scan.Fund("10.0.0.1", ping=True, antwortet=True), scan.Fund("10.0.0.2", ping=True, antwortet=True)]
+        d = self.dialog(funde, halt=halt, halt_nach=1)
+        self.assertTrue(warten_bis(lambda: d.tabelle.rowCount() == 1))
+        self.assertEqual(d.start_knopf.text(), "Abbrechen")
+        self.assertFalse(d.netz.isEnabled())
+        d.start_knopf.click()
+        self.assertTrue(self.fertig(d))
+        self.assertIn("Abgebrochen – 1 Gerät gefunden", d.status.text())
+        self.assertTrue(d.netz.isEnabled())
+
+        # Erneut suchen beginnt von vorn
+        halt.set()
+        d.start_knopf.click()
+        self.assertTrue(self.fertig(d))
+        self.assertEqual(len(self.erstellt), 2)
+        self.assertEqual(d.tabelle.rowCount(), 2)
+
+    def test_schliessen_bricht_ab(self):
+        d = self.dialog([scan.Fund("10.0.0.1", antwortet=True)], halt=threading.Event(), halt_nach=0)
+        self.assertIsNotNone(d._scan)
+        d.reject()
+        self.assertTrue(self.erstellt[0].abbruch.is_set())
+
+    def test_fehler_und_ungueltiges_netz(self):
+        d = self.dialog([], fehler=RuntimeError("kaputt"))
+        self.assertTrue(self.fertig(d))
+        self.assertIn("fehlgeschlagen: kaputt", d.status.text())
+
+        d.netz.setEditText("8.8.8.0/24")
+        d.start_knopf.click()
+        self.assertIn("kein privates Netz", d.status.text())
+        self.assertEqual(len(self.erstellt), 1)
+
+        d.netz.setEditText("10.1.2.3")  # einzelne Adresse: deren /24
+        d.start_knopf.click()
+        self.assertEqual(self.erstellt[-1].netz, ipaddress.ip_network("10.1.2.0/24"))
+
+    def test_ohne_netzwerk(self):
+        d = self.dialog([], netze=[])
+        self.assertEqual(self.erstellt, [])
+        self.assertIn("Kein lokales Netzwerk", d.status.text())
+
+
+class ScanImFensterTest(FensterTestBasis):
+    def test_leere_ansicht_bietet_scan_an(self):
+        f = self.fenster
+        neue = [geraet("NAS", "10.0.0.2"), geraet("PC", "10.0.0.3", [445], ping=False)]
+        aufrufe = []
+
+        class FakeDialog:
+            def __init__(self, parent, vorhandene):
+                aufrufe.append(vorhandene)
+                self.ergebnis = neue
+
+            def exec(self):
+                return QDialog.DialogCode.Accepted
+
+            def deleteLater(self):
+                pass
+
+            def scan_abbrechen(self):
+                pass
+
+        with mock.patch("netmon.hauptfenster.ScanDialog", FakeDialog):
+            f.leer.knopf_scan.click()
+        self.assertEqual(aufrufe, [[]])
+        self.assertEqual([g.name for g in self.speicher.laden().geraete], ["NAS", "PC"])
+        self.assertIs(f.stapel.currentWidget(), f.tabelle)
+        self.assertEqual(f.statusBar().currentMessage(), "2 Geräte hinzugefügt")
+        self.assertEqual([g.name for g in f.ausgewaehlte_geraete()], ["NAS"])
+
+        # Abbrechen ändert nichts
+        FakeDialog.exec = lambda self: QDialog.DialogCode.Rejected
+        with mock.patch("netmon.hauptfenster.ScanDialog", FakeDialog):
+            f.aktion_durchsuchen.trigger()
+        self.assertEqual(len(f.monitor.konfig.geraete), 2)
+        self.assertEqual(aufrufe[-1], neue)
 
 
 if __name__ == "__main__":
